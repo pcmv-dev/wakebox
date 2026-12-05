@@ -1,0 +1,217 @@
+package com.wakebox.app.data
+
+import com.wakebox.app.model.AlarmAudioMode
+import com.wakebox.app.model.AlarmEventPayload
+import com.wakebox.app.model.AlarmEventType
+import com.wakebox.app.model.AudioSource
+import com.wakebox.app.model.ExposedAlarmSensor
+import com.wakebox.app.model.HealthSnapshot
+import com.wakebox.app.model.NetworkType
+import com.wakebox.app.model.PermissionSnapshot
+import com.wakebox.app.model.RingState
+import com.wakebox.app.model.StateSnapshotPayload
+import org.json.JSONObject
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.ZoneId
+import java.time.ZonedDateTime
+
+class ContractJsonTest {
+
+    private val zone = ZoneId.of("America/Chicago")
+
+    @Test
+    fun `base discovery contains 10 entities and exposed alarm discovery encodes entity payload`() {
+        assertEquals(
+            "custom_ha/device/wakebox_pixel_9/config",
+            ContractJson.discoveryTopic("custom_ha", "pixel_9")
+        )
+        assertEquals(
+            "custom_ha/sensor/wakebox_pixel_9/alarm_work/config",
+            ContractJson.exposedAlarmDiscoveryTopic("custom_ha", "pixel_9", "work")
+        )
+        val json = JSONObject(
+            ContractJson.encodeDiscovery(
+                deviceId = "pixel_9",
+                appVersion = "0.1.0",
+                deviceName = "Bedroom Phone",
+                entityPrefix = "bedroom_alarm",
+                deviceModel = "Pixel 9"
+            )
+        )
+        assertEquals("Bedroom Phone", json.getJSONObject("dev").getString("name"))
+        assertEquals("Pixel 9", json.getJSONObject("dev").getString("model"))
+        val cmps = json.getJSONObject("cmps")
+        assertFalse(cmps.has("next_wakeup_alarm"))
+        assertEquals(10, cmps.length())
+
+        val expectedIds = mapOf(
+            "next_alarm" to "sensor.bedroom_alarm_next_alarm",
+            "snooze_until" to "sensor.bedroom_alarm_snooze_until",
+            "state" to "sensor.bedroom_alarm_state",
+            "audio_source" to "sensor.bedroom_alarm_audio_source",
+            "snooze_count" to "sensor.bedroom_alarm_snooze_count",
+            "active_alarm" to "sensor.bedroom_alarm_active_alarm",
+            "ringing" to "binary_sensor.bedroom_alarm_ringing",
+            "permission_health" to "binary_sensor.bedroom_alarm_permission_health",
+            "last_heartbeat" to "sensor.bedroom_alarm_last_heartbeat",
+            "alarm" to "event.bedroom_alarm_alarm"
+        )
+        for ((key, entityId) in expectedIds) {
+            assertTrue("Missing component $key", cmps.has(key))
+            assertEquals(entityId, cmps.getJSONObject(key).getString("default_entity_id"))
+        }
+
+        val triggerTime = ZonedDateTime.of(2026, 12, 4, 5, 30, 0, 0, zone)
+        val exposedPayload = JSONObject(
+            ContractJson.encodeExposedAlarmDiscovery(
+                deviceId = "pixel_9",
+                appVersion = "0.1.0",
+                exposed = ExposedAlarmSensor(
+                    slug = "work",
+                    alarmId = "work",
+                    label = "Work",
+                    enabled = true,
+                    haEnabled = true,
+                    audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
+                    days = listOf("mon"),
+                    nextTrigger = triggerTime
+                ),
+                deviceName = "Bedroom Phone",
+                entityPrefix = "bedroom_alarm",
+                deviceModel = "Pixel 9"
+            )
+        )
+        assertEquals("sensor.bedroom_alarm_next_alarm_work", exposedPayload.getString("default_entity_id"))
+        assertEquals("wakebox_pixel_9_alarm_work", exposedPayload.getString("unique_id"))
+        assertTrue(exposedPayload.getString("value_template").contains(".get('work')"))
+        assertTrue(exposedPayload.getString("json_attributes_template").contains("audio_mode"))
+        assertEquals("wakebox_pixel_9", exposedPayload.getJSONObject("device").getJSONArray("identifiers").getString(0))
+
+        val audioOptions = cmps.getJSONObject("audio_source").getJSONArray("options")
+        assertEquals(listOf("none", "ha_remote", "phone_local", "both"), List(audioOptions.length()) { audioOptions.getString(it) })
+    }
+
+    @Test
+    fun `state payload serializes null timestamps and exposed_alarms attributes`() {
+        val now = ZonedDateTime.of(2026, 12, 3, 21, 15, 0, 0, zone)
+        val trigger = ZonedDateTime.of(2026, 12, 4, 5, 30, 0, 0, zone)
+        val state = StateSnapshotPayload(
+            state = RingState.IDLE,
+            nextAlarm = trigger,
+            nextAlarmId = "work",
+            nextAlarmLabel = "Work",
+            nextAlarmHaEnabled = true,
+            exposedAlarms = listOf(
+                ExposedAlarmSensor(
+                    slug = "work",
+                    alarmId = "work",
+                    label = "Work",
+                    enabled = true,
+                    haEnabled = true,
+                    audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
+                    days = listOf("mon", "fri"),
+                    nextTrigger = trigger
+                ),
+                ExposedAlarmSensor(
+                    slug = "laundry",
+                    alarmId = "laundry",
+                    label = "Laundry",
+                    enabled = false,
+                    haEnabled = false,
+                    audioMode = AlarmAudioMode.PHONE_LOCAL,
+                    days = emptyList(),
+                    nextTrigger = null
+                )
+            ),
+            snoozeUntil = null,
+            snoozeCount = 0,
+            activeAlarmId = null,
+            activeAlarmLabel = null,
+            activeEventId = null,
+            audioSource = AudioSource.NONE,
+            updatedAt = now
+        )
+        val obj = JSONObject(ContractJson.encodeState(state))
+        assertEquals(1, obj.getInt("schema_version"))
+        assertEquals("idle", obj.getString("state"))
+        assertFalse(obj.getBoolean("ringing"))
+        assertFalse(obj.has("next_wakeup_alarm"))
+        assertTrue(obj.isNull("snooze_until"))
+
+        val exposedObj = obj.getJSONObject("exposed_alarms")
+        val workObj = exposedObj.getJSONObject("work")
+        assertTrue(workObj.getBoolean("enabled"))
+        assertEquals("ha_remote_fallback", workObj.getString("audio_mode"))
+        assertFalse(workObj.isNull("next_trigger"))
+
+        val laundryObj = exposedObj.getJSONObject("laundry")
+        assertFalse(laundryObj.getBoolean("enabled"))
+        assertTrue(laundryObj.isNull("next_trigger"))
+    }
+
+    @Test
+    fun `health event and ack payloads round-trip contract fields`() {
+        val now = ZonedDateTime.of(2026, 12, 4, 5, 30, 0, 0, zone)
+        val health = HealthSnapshot(
+            timestamp = now,
+            appVersion = "0.1.0",
+            batteryPct = 87,
+            isCharging = true,
+            networkType = NetworkType.WIFI,
+            permissions = PermissionSnapshot(
+                exactAlarm = true,
+                fullScreenIntent = true,
+                notifications = true,
+                batteryOptExempt = false
+            ),
+            scheduledCount = 1,
+            nextAlarm = now
+        )
+        val healthObj = JSONObject(ContractJson.encodeHealth(health))
+        assertFalse(healthObj.getBoolean("permissions_ok"))
+        assertEquals("wifi", healthObj.getString("network_type"))
+        assertFalse(healthObj.isNull("next_alarm"))
+        assertFalse(healthObj.has("next_wakeup_alarm"))
+
+        val event = AlarmEventPayload(
+            eventType = AlarmEventType.RING,
+            eventId = "20261204T053000-abc123",
+            alarmId = "work",
+            alarmLabel = "Work",
+            haEnabled = true,
+            audioMode = AlarmAudioMode.PHONE_LOCAL,
+            scheduledAt = now,
+            firedAt = now,
+            snoozeUntil = null,
+            snoozeCount = 0,
+            mediaUrl = "http://10.1.1.76:42420/alarm_abc.mp3"
+        )
+        val eventObj = JSONObject(ContractJson.encodeEvent(event))
+        assertEquals("ring", eventObj.getString("event_type"))
+        assertEquals("phone_local", eventObj.getString("audio_mode"))
+        assertFalse(eventObj.getBoolean("expects_ack"))
+        assertTrue(eventObj.isNull("reason"))
+        assertEquals("http://10.1.1.76:42420/alarm_abc.mp3", eventObj.getString("media_url"))
+
+        val ack = ContractJson.decodeAck(
+            """{"schema_version":1,"event_id":"20261204T053000-abc123","handled":true,"reason":"speaker_playing","responder":"wakebox_blueprint","timestamp":"2026-12-04T05:30:03-06:00"}"""
+        )
+        assertNotNull(ack)
+        assertTrue(ack!!.handled)
+        assertEquals("speaker_playing", ack.reason)
+
+        val cmd = ContractJson.decodeCommand(
+            """{"command_id":"cmd1","action":"upsert_alarm","target_slug":"work","hour":7,"minute":30,"enabled":true}"""
+        )
+        assertNotNull(cmd)
+        assertEquals("upsert_alarm", cmd!!.action)
+        assertEquals("work", cmd.targetSlug)
+        assertEquals(7, cmd.hour)
+        assertEquals(30, cmd.minute)
+        assertEquals(true, cmd.enabled)
+    }
+}

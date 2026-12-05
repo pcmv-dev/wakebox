@@ -1,0 +1,714 @@
+package com.wakebox.app.engine
+
+import com.wakebox.app.BuildConfig
+import com.wakebox.app.bridge.HaBridge
+import com.wakebox.app.bridge.HandshakeResult
+import com.wakebox.app.data.ContractJson
+import com.wakebox.app.data.WakeBoxRepository
+import com.wakebox.app.model.ActiveRingingSession
+import com.wakebox.app.model.Alarm
+import com.wakebox.app.model.AlarmAudioMode
+import com.wakebox.app.model.AlarmEventPayload
+import com.wakebox.app.model.AlarmEventType
+import com.wakebox.app.model.AudioSource
+import com.wakebox.app.model.ExposedAlarmSensor
+import com.wakebox.app.model.HealthSnapshot
+import com.wakebox.app.model.NetworkType
+import com.wakebox.app.model.RingState
+import com.wakebox.app.model.RuntimeAlarmState
+import com.wakebox.app.model.StateSnapshotPayload
+import com.wakebox.app.model.WakeBoxSettings
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.time.Clock
+import java.time.Duration
+import java.time.Instant
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
+import java.util.UUID
+
+class AlarmCoordinator(
+    private val repository: WakeBoxRepository,
+    private val scheduler: AlarmScheduler,
+    private val audioController: AlarmAudioController,
+    private val haBridge: HaBridge,
+    private val healthChecker: PermissionHealthChecker,
+    private val scope: CoroutineScope,
+    private val clock: Clock = Clock.systemDefaultZone(),
+    private val mediaServer: RingtoneMediaServer = NoopRingtoneMediaServer
+) {
+    private val stateMutex = Mutex()
+    private var handshakeJob: Job? = null
+    private var escalationJob: Job? = null
+
+    private val _activeSession = MutableStateFlow<ActiveRingingSession?>(null)
+    val activeSession: StateFlow<ActiveRingingSession?> = _activeSession.asStateFlow()
+
+    private val _lastSyncStatus = MutableStateFlow("Not synced yet")
+    val lastSyncStatus: StateFlow<String> = _lastSyncStatus.asStateFlow()
+
+    private val _lastHeartbeatAt = MutableStateFlow<ZonedDateTime?>(null)
+    val lastHeartbeatAt: StateFlow<ZonedDateTime?> = _lastHeartbeatAt.asStateFlow()
+
+    val alarms: StateFlow<List<Alarm>> = repository.alarms
+    val settings: StateFlow<WakeBoxSettings> = repository.settings
+    val runtimeState: StateFlow<RuntimeAlarmState> = repository.runtimeState
+
+    suspend fun saveAlarms(alarms: List<Alarm>) {
+        repository.saveAlarms(alarms)
+        syncAlarmsAndPublish()
+    }
+
+    suspend fun upsertAlarm(alarm: Alarm) {
+        val current = repository.alarms.value.toMutableList()
+        val validatedAlarm = if (NextTriggerCalculator.validateExposedSensor(alarm, current) != null) {
+            alarm.copy(exposeHaSensor = false)
+        } else {
+            alarm
+        }
+        val idx = current.indexOfFirst { it.id == validatedAlarm.id }
+        if (idx >= 0) current[idx] = validatedAlarm else current.add(validatedAlarm)
+        saveAlarms(current)
+    }
+
+    suspend fun deleteAlarm(alarmId: String) {
+        val updated = repository.alarms.value.filterNot { it.id == alarmId }
+        scheduler.cancelAlarm(alarmId)
+        saveAlarms(updated)
+    }
+
+    suspend fun toggleAlarm(alarmId: String, enabled: Boolean) {
+        val updated = repository.alarms.value.map {
+            if (it.id == alarmId) it.copy(enabled = enabled) else it
+        }
+        saveAlarms(updated)
+    }
+
+    suspend fun updateSettings(newSettings: WakeBoxSettings) {
+        repository.updateSettings(newSettings)
+        syncAlarmsAndPublish()
+    }
+
+    private fun computeDiscoveryHash(settings: WakeBoxSettings, exposedAlarms: List<ExposedAlarmSensor>): String {
+        val deviceId = settings.normalizedDeviceId()
+        val entityPrefix = settings.normalizedEntityPrefix()
+        val parts = buildString {
+            append(
+                ContractJson.encodeDiscovery(
+                    deviceId = deviceId,
+                    appVersion = BuildConfig.VERSION_NAME,
+                    deviceName = settings.deviceName,
+                    entityPrefix = entityPrefix
+                )
+            )
+            exposedAlarms.sortedBy { it.slug }.forEach { exposed ->
+                append('\n')
+                append(
+                    ContractJson.encodeExposedAlarmDiscovery(
+                        deviceId = deviceId,
+                        appVersion = BuildConfig.VERSION_NAME,
+                        exposed = exposed,
+                        deviceName = settings.deviceName,
+                        entityPrefix = entityPrefix
+                    )
+                )
+            }
+        }
+        return ContractJson.discoveryFingerprint(parts)
+    }
+
+    private suspend fun ensureDiscoveryUpToDate(
+        settings: WakeBoxSettings,
+        exposedAlarms: List<ExposedAlarmSensor>,
+        force: Boolean = false
+    ): Pair<Boolean, Result<Unit>?> {
+        val hash = computeDiscoveryHash(settings, exposedAlarms)
+        val runtime = repository.runtimeState.value
+        val currentSlugs = exposedAlarms.map { it.slug }.toSet()
+        val removedSlugs = (runtime.publishedExposedSlugs - currentSlugs).sorted()
+        if (!force && hash == runtime.lastPublishedDiscoveryHash && removedSlugs.isEmpty()) {
+            return false to null
+        }
+        val res = haBridge.publishDiscovery(settings, BuildConfig.VERSION_NAME, exposedAlarms, removedSlugs)
+        if (res.isSuccess) {
+            repository.updateRuntimeState(
+                repository.runtimeState.value.copy(
+                    lastPublishedDiscoveryHash = hash,
+                    publishedExposedSlugs = currentSlugs
+                )
+            )
+        }
+        return true to res
+    }
+
+    suspend fun pullAndApplyRemoteCommands(): Int {
+        val curSettings = repository.settings.value
+        if (!canReachMqtt(curSettings, healthChecker.networkType())) return 0
+        val cmds = haBridge.fetchPendingCommandsAndClear(curSettings).getOrNull().orEmpty()
+        if (cmds.isEmpty()) return 0
+
+        val updated = repository.alarms.value.toMutableList()
+        var changed = false
+        for (cmd in cmds) {
+            val idx = updated.indexOfFirst { alarm ->
+                (cmd.targetAlarmId != null && alarm.id == cmd.targetAlarmId) ||
+                    (cmd.targetSlug != null && alarm.sensorSlug() == cmd.targetSlug) ||
+                    (cmd.label != null && alarm.label.equals(cmd.label, ignoreCase = true))
+            }
+            when (cmd.action) {
+                "toggle_alarm" -> {
+                    if (idx >= 0 && cmd.enabled != null) {
+                        val cur = updated[idx]
+                        if (cur.enabled != cmd.enabled) {
+                            updated[idx] = cur.copy(enabled = cmd.enabled)
+                            changed = true
+                        }
+                    }
+                }
+
+                "upsert_alarm" -> {
+                    if (idx >= 0) {
+                        val cur = updated[idx]
+                        val next = cur.copy(
+                            hour = cmd.hour?.coerceIn(0, 23) ?: cur.hour,
+                            minute = cmd.minute?.coerceIn(0, 59) ?: cur.minute,
+                            enabled = cmd.enabled ?: cur.enabled,
+                            label = cmd.label ?: cur.label
+                        )
+                        if (next != cur) {
+                            updated[idx] = next
+                            changed = true
+                        }
+                    } else if (cmd.hour != null && cmd.minute != null) {
+                        val newAlarm = Alarm(
+                            id = "alarm_${UUID.randomUUID().toString().take(8)}",
+                            hour = cmd.hour.coerceIn(0, 23),
+                            minute = cmd.minute.coerceIn(0, 59),
+                            label = cmd.label ?: "Alarm",
+                            enabled = cmd.enabled ?: true,
+                            exposeHaSensor = cmd.targetSlug != null
+                        )
+                        updated.add(newAlarm)
+                        changed = true
+                    }
+                }
+
+                "delete_alarm" -> {
+                    if (idx >= 0) {
+                        val removed = updated.removeAt(idx)
+                        scheduler.cancelAlarm(removed.id)
+                        changed = true
+                    }
+                }
+            }
+        }
+        if (changed) {
+            saveAlarms(updated)
+        }
+        return cmds.size
+    }
+
+    suspend fun syncAlarmsAndPublish(): Result<Unit> {
+        val now = ZonedDateTime.now(clock)
+        scheduler.rescheduleAll(repository.alarms.value, repository.runtimeState.value, now)
+        val curSettings = repository.settings.value
+        if (curSettings.brokerHost.isBlank()) {
+            _lastSyncStatus.value = "Local only (MQTT broker not configured)"
+            return Result.success(Unit)
+        }
+        val statePayload = buildStateSnapshot(now)
+        val (_, discoveryRes) = ensureDiscoveryUpToDate(curSettings, statePayload.exposedAlarms)
+        val result = haBridge.publishState(curSettings, statePayload)
+        _lastSyncStatus.value = when {
+            discoveryRes != null && discoveryRes.isFailure ->
+                "Discovery sync failed: ${discoveryRes.exceptionOrNull()?.message ?: "unknown"}"
+            result.isSuccess -> "Synced state at ${now.toLocalTime().withNano(0)}"
+            else -> "Sync failed: ${result.exceptionOrNull()?.message ?: "unknown"}"
+        }
+        return result
+    }
+
+    suspend fun publishDiscovery(): Result<Unit> {
+        val curSettings = repository.settings.value
+        val now = ZonedDateTime.now(clock)
+        val exposed = NextTriggerCalculator.resolveExposedAlarmSensors(repository.alarms.value, now)
+        val (_, res) = ensureDiscoveryUpToDate(curSettings, exposed, force = true)
+        val finalRes = res ?: Result.success(Unit)
+        if (finalRes.isSuccess && curSettings.brokerHost.isNotBlank()) {
+            haBridge.publishState(curSettings, buildStateSnapshot(now))
+        }
+        _lastSyncStatus.value = finalRes.fold(
+            onSuccess = { "Discovery published for ${curSettings.normalizedDeviceId()}" },
+            onFailure = { "Discovery failed: ${it.message ?: "unknown"}" }
+        )
+        return finalRes
+    }
+
+    suspend fun sendHeartbeat(includeDiscovery: Boolean = false): Result<HealthSnapshot> {
+        pullAndApplyRemoteCommands()
+        val now = ZonedDateTime.now(clock)
+        val curSettings = repository.settings.value
+        val alarms = repository.alarms.value
+        val summary = NextTriggerCalculator.computeNextAlarms(alarms, now)
+        val (attemptedDiscovery, discoveryRes) = ensureDiscoveryUpToDate(
+            curSettings,
+            summary.exposedAlarms,
+            force = includeDiscovery
+        )
+        if (attemptedDiscovery && discoveryRes?.isSuccess == true && curSettings.brokerHost.isNotBlank()) {
+            haBridge.publishState(curSettings, buildStateSnapshot(now))
+        }
+        val scheduledCount = alarms.count { it.enabled }
+        val health = healthChecker.snapshot(scheduledCount, summary.nextAlarm, now)
+        val res = haBridge.publishHealth(curSettings, health)
+        if (res.isSuccess) {
+            _lastHeartbeatAt.value = now
+        }
+        _lastSyncStatus.value = res.fold(
+            onSuccess = { "Heartbeat sent (${health.networkType.wireName})" },
+            onFailure = { "Heartbeat failed: ${it.message ?: "unknown"}" }
+        )
+        return res.map { health }
+    }
+
+    suspend fun onAlarmFired(alarmId: String, isSnooze: Boolean, scheduledAtMillis: Long) {
+        val now = ZonedDateTime.now(clock)
+        val curSettings = repository.settings.value
+        val storedAlarm = repository.alarms.value.firstOrNull { it.id == alarmId }
+            ?: Alarm(
+                id = alarmId,
+                hour = now.hour,
+                minute = now.minute,
+                label = "Alarm",
+                enabled = true,
+                haEnabled = false,
+                audioMode = AlarmAudioMode.PHONE_LOCAL,
+                snoozeMinutes = curSettings.defaultSnoozeMinutes,
+                escalationMinutes = curSettings.defaultEscalationMinutes
+            )
+
+        val scheduledAt = if (scheduledAtMillis > 0L) {
+            Instant.ofEpochMilli(scheduledAtMillis).atZone(clock.zone)
+        } else {
+            now
+        }
+        val isLateWake = Duration.between(scheduledAt, now).seconds > LATE_WAKE_THRESHOLD_SECONDS
+        val snoozeCount = if (isSnooze) repository.runtimeState.value.snoozeCount else 0
+        val eventId = generateEventId(now)
+
+        if (isSnooze) {
+            repository.updateRuntimeState(
+                repository.runtimeState.value.copy(snoozeAlarmId = null, snoozeUntil = null)
+            )
+        }
+        scheduler.rescheduleAll(repository.alarms.value, repository.runtimeState.value, now)
+
+        val network = healthChecker.networkType()
+        val canUseMqtt = canReachMqtt(curSettings, network)
+        val mode = storedAlarm.audioMode
+
+        val initialSession = ActiveRingingSession(
+            alarmId = storedAlarm.id,
+            alarmLabel = storedAlarm.label,
+            haEnabled = storedAlarm.haEnabled,
+            audioMode = mode,
+            ringtoneUri = storedAlarm.ringtoneUri,
+            eventId = eventId,
+            ringState = when {
+                mode == AlarmAudioMode.SILENT_VIBRATE_ONLY -> RingState.RINGING
+                isLateWake -> RingState.FALLBACK_RINGING
+                else -> RingState.RINGING
+            },
+            audioSource = when {
+                mode == AlarmAudioMode.SILENT_VIBRATE_ONLY -> AudioSource.NONE
+                mode == AlarmAudioMode.PHONE_LOCAL || isLateWake -> AudioSource.PHONE_LOCAL
+                else -> AudioSource.NONE
+            },
+            scheduledAt = scheduledAt,
+            firedAt = now,
+            snoozeMinutes = storedAlarm.snoozeMinutes,
+            escalationMinutes = storedAlarm.escalationMinutes,
+            snoozeCount = snoozeCount,
+            handshakeNote = when {
+                mode == AlarmAudioMode.SILENT_VIBRATE_ONLY -> "Silent / vibrate mode"
+                isLateWake -> "Late wake (>2 min): playing locally"
+                mode == AlarmAudioMode.PHONE_LOCAL -> if (storedAlarm.haEnabled) "Playing on phone • notifying HA" else "Playing on phone"
+                else -> "Contacting Home Assistant..."
+            }
+        )
+
+        stateMutex.withLock {
+            handshakeJob?.cancel()
+            escalationJob?.cancel()
+            mediaServer.stop()
+            _activeSession.value = initialSession
+            startEscalationTimerLocked(eventId, storedAlarm.escalationMinutes, curSettings)
+        }
+
+        if (mode == AlarmAudioMode.SILENT_VIBRATE_ONLY) {
+            audioController.startVibrateOnly()
+            if (storedAlarm.haEnabled && canUseMqtt) {
+                scope.launch {
+                    val event = buildEvent(AlarmEventType.RING, initialSession, snoozeUntil = null, reason = "silent_mode")
+                    haBridge.publishEventWithRetry(curSettings, event, buildStateSnapshot(ZonedDateTime.now(clock)), 4_000L)
+                }
+            }
+            return
+        }
+
+        if (isLateWake) {
+            audioController.startLocalLoop(curSettings.alarmVolumePct, storedAlarm.ringtoneUri)
+            if (storedAlarm.haEnabled && canUseMqtt) {
+                scope.launch {
+                    val event = buildEvent(AlarmEventType.MISSED, initialSession, snoozeUntil = null, reason = "late_wake")
+                    haBridge.publishEventWithRetry(curSettings, event, buildStateSnapshot(ZonedDateTime.now(clock)), 4_000L)
+                }
+            }
+            return
+        }
+
+        if (mode == AlarmAudioMode.PHONE_LOCAL) {
+            audioController.startLocalLoop(curSettings.alarmVolumePct, storedAlarm.ringtoneUri)
+            if (storedAlarm.haEnabled && canUseMqtt) {
+                scope.launch {
+                    val event = buildEvent(AlarmEventType.RING, initialSession, snoozeUntil = null, reason = null)
+                    haBridge.publishEventWithRetry(curSettings, event, buildStateSnapshot(ZonedDateTime.now(clock)), 5_000L)
+                }
+            }
+            return
+        }
+
+        // HA_REMOTE_WITH_FALLBACK
+        if (!storedAlarm.haEnabled || !canUseMqtt) {
+            val reason = when {
+                !storedAlarm.haEnabled -> "ha_disabled_on_alarm"
+                curSettings.brokerHost.isBlank() -> "broker_not_configured"
+                else -> "off_wifi"
+            }
+            triggerLocalFallback(eventId, reason, curSettings, publishToBroker = storedAlarm.haEnabled && canUseMqtt)
+            return
+        }
+
+        val job = scope.launch {
+            val mediaUrl = mediaServer.startFor(storedAlarm.ringtoneUri)
+            val ringEvent = buildEvent(
+                type = AlarmEventType.RING,
+                session = initialSession,
+                snoozeUntil = null,
+                reason = null,
+                mediaUrl = mediaUrl
+            )
+            val stateSnapshot = buildStateSnapshot(now)
+            val result = haBridge.runRingHandshake(curSettings, ringEvent, stateSnapshot, curSettings.ackTimeoutMs)
+            when (result) {
+                is HandshakeResult.Acked -> {
+                    stateMutex.withLock {
+                        val cur = _activeSession.value
+                        if (cur != null && cur.eventId == eventId) {
+                            _activeSession.value = cur.copy(
+                                audioSource = if (cur.audioSource == AudioSource.PHONE_LOCAL || cur.audioSource == AudioSource.BOTH) {
+                                    AudioSource.BOTH
+                                } else {
+                                    AudioSource.HA_REMOTE
+                                },
+                                handshakeNote = "HA playing remotely (${result.reason})"
+                            )
+                        }
+                    }
+                    haBridge.publishState(curSettings, buildStateSnapshot(ZonedDateTime.now(clock)))
+                }
+
+                is HandshakeResult.Nacked -> {
+                    triggerLocalFallback(eventId, "nack_received:${result.reason}", curSettings, publishToBroker = true)
+                }
+
+                HandshakeResult.TimedOut -> {
+                    triggerLocalFallback(eventId, "ack_timeout", curSettings, publishToBroker = true)
+                }
+
+                is HandshakeResult.BrokerUnreachable -> {
+                    triggerLocalFallback(eventId, "broker_unreachable", curSettings, publishToBroker = false)
+                }
+            }
+        }
+        stateMutex.withLock { handshakeJob = job }
+    }
+
+    suspend fun snooze() {
+        val now = ZonedDateTime.now(clock)
+        val curSettings = repository.settings.value
+        val session: ActiveRingingSession
+        val newSnoozeCount: Int
+        val snoozeUntil: ZonedDateTime
+
+        stateMutex.withLock {
+            session = _activeSession.value ?: return
+            handshakeJob?.cancel()
+            escalationJob?.cancel()
+            mediaServer.stop()
+            audioController.stop()
+            newSnoozeCount = session.snoozeCount + 1
+            snoozeUntil = now.plusMinutes(session.snoozeMinutes.toLong())
+            _activeSession.value = null
+        }
+
+        repository.updateRuntimeState(
+            repository.runtimeState.value.copy(
+                snoozeAlarmId = session.alarmId,
+                snoozeUntil = snoozeUntil,
+                snoozeCount = newSnoozeCount
+            )
+        )
+        scheduler.scheduleSnooze(session.alarmId, snoozeUntil)
+
+        if (!canReachMqtt(curSettings, healthChecker.networkType())) {
+            _lastSyncStatus.value = "Snoozed locally until ${snoozeUntil.toLocalTime().withNano(0)}"
+            return
+        }
+
+        val statePayload = buildStateSnapshot(now)
+        val snoozeEvent = buildEvent(
+            type = AlarmEventType.SNOOZE,
+            session = session.copy(snoozeCount = newSnoozeCount),
+            snoozeUntil = snoozeUntil,
+            reason = "user_snooze"
+        )
+        val res = haBridge.publishEventWithRetry(curSettings, snoozeEvent, statePayload, 10_000L)
+        _lastSyncStatus.value = res.fold(
+            onSuccess = { "Snoozed until ${snoozeUntil.toLocalTime().withNano(0)}" },
+            onFailure = { "Snoozed locally (MQTT failed: ${it.message})" }
+        )
+    }
+
+    suspend fun dismiss(reason: String = "user_swipe") {
+        val now = ZonedDateTime.now(clock)
+        val curSettings = repository.settings.value
+        val session: ActiveRingingSession?
+
+        stateMutex.withLock {
+            session = _activeSession.value
+            handshakeJob?.cancel()
+            escalationJob?.cancel()
+            mediaServer.stop()
+            audioController.stop()
+            _activeSession.value = null
+        }
+
+        scheduler.cancelSnooze()
+        val clearedRuntime = repository.runtimeState.value.copy(
+            snoozeAlarmId = null,
+            snoozeUntil = null,
+            snoozeCount = 0
+        )
+        repository.updateRuntimeState(clearedRuntime)
+
+        if (session != null) {
+            val currentAlarms = repository.alarms.value
+            val matched = currentAlarms.firstOrNull { it.id == session.alarmId }
+            if (matched != null && matched.daysOfWeek.isEmpty()) {
+                val updated = currentAlarms.map {
+                    if (it.id == matched.id) it.copy(enabled = false) else it
+                }
+                repository.saveAlarms(updated)
+                scheduler.cancelAlarm(matched.id)
+            } else {
+                scheduler.rescheduleAll(repository.alarms.value, clearedRuntime, now)
+            }
+
+            if (!canReachMqtt(curSettings, healthChecker.networkType())) {
+                _lastSyncStatus.value = "Dismissed locally"
+                return
+            }
+
+            val statePayload = buildStateSnapshot(now)
+            val dismissEvent = buildEvent(
+                type = AlarmEventType.DISMISS,
+                session = session,
+                snoozeUntil = null,
+                reason = reason
+            )
+            val res = haBridge.publishEventWithRetry(curSettings, dismissEvent, statePayload, 10_000L)
+            _lastSyncStatus.value = res.fold(
+                onSuccess = { "Dismissed and synced to HA" },
+                onFailure = { "Dismissed locally (MQTT failed: ${it.message})" }
+            )
+        } else {
+            syncAlarmsAndPublish()
+        }
+    }
+
+    fun silenceLocalOnly() {
+        audioController.stop()
+        val cur = _activeSession.value ?: return
+        _activeSession.value = cur.copy(
+            audioSource = if (cur.audioSource == AudioSource.BOTH || cur.audioSource == AudioSource.HA_REMOTE) {
+                AudioSource.HA_REMOTE
+            } else {
+                AudioSource.NONE
+            },
+            handshakeNote = "Local audio silenced"
+        )
+    }
+
+    fun previewRingtone(ringtoneUri: String?, volumePct: Int) {
+        audioController.previewRingtone(ringtoneUri, volumePct)
+    }
+
+    fun stopPreview() {
+        audioController.stopPreview()
+    }
+
+    private fun canReachMqtt(settings: WakeBoxSettings, network: NetworkType): Boolean {
+        if (settings.brokerHost.isBlank()) return false
+        return network == NetworkType.WIFI || (settings.allowMqttOffWifi && network != NetworkType.NONE)
+    }
+
+    private suspend fun triggerLocalFallback(
+        eventId: String,
+        reason: String,
+        settings: WakeBoxSettings,
+        publishToBroker: Boolean
+    ) {
+        val sessionSnapshot: ActiveRingingSession?
+        stateMutex.withLock {
+            val cur = _activeSession.value
+            if (cur == null || cur.eventId != eventId) return
+            mediaServer.stop()
+            if (cur.audioMode == AlarmAudioMode.SILENT_VIBRATE_ONLY) {
+                audioController.startVibrateOnly()
+                val updated = cur.copy(
+                    ringState = RingState.RINGING,
+                    audioSource = AudioSource.NONE,
+                    handshakeNote = "Silent / vibrate mode ($reason)"
+                )
+                _activeSession.value = updated
+                sessionSnapshot = updated
+            } else {
+                audioController.startLocalLoop(settings.alarmVolumePct, cur.ringtoneUri)
+                val updated = cur.copy(
+                    ringState = RingState.FALLBACK_RINGING,
+                    audioSource = AudioSource.PHONE_LOCAL,
+                    handshakeNote = "Local fallback active ($reason)"
+                )
+                _activeSession.value = updated
+                sessionSnapshot = updated
+            }
+        }
+
+        if (publishToBroker && sessionSnapshot != null) {
+            val now = ZonedDateTime.now(clock)
+            val event = buildEvent(AlarmEventType.FALLBACK, sessionSnapshot, snoozeUntil = null, reason = reason)
+            haBridge.publishEventWithRetry(settings, event, buildStateSnapshot(now), 5_000L)
+        }
+    }
+
+    private fun startEscalationTimerLocked(
+        eventId: String,
+        escalationMinutes: Int,
+        settings: WakeBoxSettings
+    ) {
+        val delayMs = (escalationMinutes.coerceAtLeast(1) * 60_000L)
+        escalationJob = scope.launch {
+            delay(delayMs)
+            val escalatedSession: ActiveRingingSession?
+            stateMutex.withLock {
+                val cur = _activeSession.value
+                if (cur == null || cur.eventId != eventId) return@launch
+                if (cur.audioMode == AlarmAudioMode.SILENT_VIBRATE_ONLY) {
+                    audioController.startVibrateOnly()
+                    val updated = cur.copy(
+                        ringState = RingState.ESCALATING,
+                        audioSource = AudioSource.NONE,
+                        handshakeNote = "Escalating: silent vibration active"
+                    )
+                    _activeSession.value = updated
+                    escalatedSession = updated
+                } else {
+                    val targetVolume = maxOf(settings.escalationVolumePct, settings.alarmVolumePct)
+                    audioController.escalateVolume(targetVolume, cur.ringtoneUri)
+                    val nextAudio = if (cur.audioSource == AudioSource.HA_REMOTE || cur.audioSource == AudioSource.BOTH) {
+                        AudioSource.BOTH
+                    } else {
+                        AudioSource.PHONE_LOCAL
+                    }
+                    val updated = cur.copy(
+                        ringState = RingState.ESCALATING,
+                        audioSource = nextAudio,
+                        handshakeNote = "Escalating: local audio + vibration active"
+                    )
+                    _activeSession.value = updated
+                    escalatedSession = updated
+                }
+            }
+            if (escalatedSession != null && canReachMqtt(settings, healthChecker.networkType())) {
+                val now = ZonedDateTime.now(clock)
+                val event = buildEvent(AlarmEventType.ESCALATE, escalatedSession, snoozeUntil = null, reason = "escalation_timer")
+                haBridge.publishEventWithRetry(settings, event, buildStateSnapshot(now), 5_000L)
+            }
+        }
+    }
+
+    fun buildStateSnapshot(now: ZonedDateTime): StateSnapshotPayload {
+        val session = _activeSession.value
+        val runtime = repository.runtimeState.value
+        val summary = NextTriggerCalculator.computeNextAlarms(repository.alarms.value, now)
+        val ringState = when {
+            session != null -> session.ringState
+            runtime.snoozeUntil != null && runtime.snoozeUntil.isAfter(now) -> RingState.SNOOZED
+            else -> RingState.IDLE
+        }
+        return StateSnapshotPayload(
+            state = ringState,
+            nextAlarm = summary.nextAlarm,
+            nextAlarmId = summary.nextAlarmEntity?.id,
+            nextAlarmLabel = summary.nextAlarmEntity?.label,
+            nextAlarmHaEnabled = summary.nextAlarmEntity?.haEnabled,
+            exposedAlarms = summary.exposedAlarms,
+            snoozeUntil = if (session == null) runtime.snoozeUntil?.takeIf { it.isAfter(now) } else null,
+            snoozeCount = session?.snoozeCount ?: runtime.snoozeCount,
+            activeAlarmId = session?.alarmId,
+            activeAlarmLabel = session?.alarmLabel,
+            activeEventId = session?.eventId,
+            audioSource = session?.audioSource ?: AudioSource.NONE,
+            updatedAt = now
+        )
+    }
+
+    private fun buildEvent(
+        type: AlarmEventType,
+        session: ActiveRingingSession,
+        snoozeUntil: ZonedDateTime?,
+        reason: String?,
+        mediaUrl: String? = null
+    ): AlarmEventPayload = AlarmEventPayload(
+        eventType = type,
+        eventId = session.eventId,
+        alarmId = session.alarmId,
+        alarmLabel = session.alarmLabel,
+        haEnabled = session.haEnabled,
+        audioMode = session.audioMode,
+        scheduledAt = session.scheduledAt,
+        firedAt = session.firedAt,
+        snoozeUntil = snoozeUntil,
+        snoozeCount = session.snoozeCount,
+        reason = reason,
+        mediaUrl = mediaUrl
+    )
+
+    private fun generateEventId(now: ZonedDateTime): String {
+        val stamp = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss").format(now)
+        val suffix = UUID.randomUUID().toString().replace("-", "").take(6)
+        return "$stamp-$suffix"
+    }
+
+    companion object {
+        const val LATE_WAKE_THRESHOLD_SECONDS = 120L
+    }
+}

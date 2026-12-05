@@ -1,0 +1,151 @@
+package com.wakebox.app.ui
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
+import androidx.compose.material3.Icon
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import com.wakebox.app.contract.MainUiState
+import com.wakebox.app.contract.WakeBoxActions
+import com.wakebox.app.contract.WakeBoxViewModel
+import com.wakebox.app.model.Alarm
+import com.wakebox.app.model.AlarmAudioMode
+import com.wakebox.app.ui.alarms.AlarmEditorScreen
+import com.wakebox.app.ui.alarms.AlarmsScreen
+import com.wakebox.app.ui.components.AlarmGlyph
+import com.wakebox.app.ui.health.HealthScreen
+import com.wakebox.app.ui.settings.SettingsScreen
+import com.wakebox.app.ui.theme.Wb
+import com.wakebox.app.ui.theme.WakeBoxTheme
+import java.time.DayOfWeek
+
+class MainActivity : ComponentActivity() {
+
+    private val viewModel: WakeBoxViewModel by viewModels()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            WakeBoxTheme {
+                val state by viewModel.mainUiState.collectAsState()
+                WakeBoxApp(state = state, actions = viewModel)
+            }
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        viewModel.refreshHealth()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        viewModel.stopPreview()
+    }
+}
+
+private enum class Tab(val label: String) { ALARMS("Alarms"), HEALTH("Health"), SETTINGS("Settings") }
+
+@Composable
+private fun WakeBoxApp(state: MainUiState, actions: WakeBoxActions) {
+    var tabIndex by rememberSaveable { mutableIntStateOf(0) }
+    var editing by remember { mutableStateOf<Alarm?>(null) }
+
+    val alarmBeingEdited = editing
+    if (alarmBeingEdited != null) {
+        AlarmEditorScreen(
+            initial = alarmBeingEdited,
+            existingAlarms = state.alarms.map { it.alarm },
+            settings = state.settings,
+            actions = actions,
+            onClose = { editing = null }
+        )
+        return
+    }
+
+    Scaffold(
+        containerColor = Wb.Bg,
+        bottomBar = {
+            NavigationBar(containerColor = Wb.NavBar) {
+                Tab.entries.forEachIndexed { index, tab ->
+                    NavigationBarItem(
+                        selected = tabIndex == index,
+                        onClick = { tabIndex = index },
+                        label = { Text(tab.label) },
+                        icon = {
+                            when (tab) {
+                                Tab.ALARMS -> AlarmGlyph(
+                                    color = if (tabIndex == index) Wb.Accent else Wb.TextSecondary
+                                )
+                                Tab.HEALTH -> BadgedBox(badge = {
+                                    if (!state.permissions.permissionsOk) Badge(containerColor = Wb.Bad)
+                                }) { Icon(Icons.Default.Favorite, contentDescription = null) }
+                                Tab.SETTINGS -> Icon(Icons.Default.Settings, contentDescription = null)
+                            }
+                        },
+                        colors = NavigationBarItemDefaults.colors(
+                            selectedIconColor = Wb.Accent,
+                            selectedTextColor = Wb.Accent,
+                            indicatorColor = Wb.AccentContainer,
+                            unselectedIconColor = Wb.TextSecondary,
+                            unselectedTextColor = Wb.TextSecondary
+                        )
+                    )
+                }
+            }
+        }
+    ) { padding ->
+        Box(modifier = Modifier.padding(padding)) {
+            when (Tab.entries[tabIndex]) {
+                Tab.ALARMS -> AlarmsScreen(
+                    state = state,
+                    onToggle = actions::toggleAlarm,
+                    onEdit = { editing = it },
+                    onNew = { editing = newAlarm(state) }
+                )
+                Tab.HEALTH -> HealthScreen(state = state, actions = actions)
+                Tab.SETTINGS -> SettingsScreen(state = state, actions = actions)
+            }
+        }
+    }
+}
+
+private fun newAlarm(state: MainUiState) = Alarm(
+    id = "",
+    hour = 7,
+    minute = 0,
+    label = "Morning",
+    enabled = true,
+    daysOfWeek = setOf(
+        DayOfWeek.MONDAY,
+        DayOfWeek.TUESDAY,
+        DayOfWeek.WEDNESDAY,
+        DayOfWeek.THURSDAY,
+        DayOfWeek.FRIDAY
+    ),
+    haEnabled = true,
+    audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
+    snoozeMinutes = state.settings.defaultSnoozeMinutes,
+    escalationMinutes = state.settings.defaultEscalationMinutes
+)

@@ -1,0 +1,256 @@
+package com.wakebox.app.model
+
+import java.time.DayOfWeek
+import java.time.ZonedDateTime
+
+enum class AlarmAudioMode(val wireName: String, val label: String) {
+    HA_REMOTE_WITH_FALLBACK("ha_remote_fallback", "HA Speaker + Phone Fallback"),
+    PHONE_LOCAL("phone_local", "Phone Audio"),
+    SILENT_VIBRATE_ONLY("silent_vibrate", "Silent / Vibrate");
+
+    companion object {
+        fun fromWire(value: String?): AlarmAudioMode = when (value) {
+            "ha_remote_fallback", "ha_first_fallback" -> HA_REMOTE_WITH_FALLBACK
+            "phone_local" -> PHONE_LOCAL
+            "silent_vibrate" -> SILENT_VIBRATE_ONLY
+            else -> HA_REMOTE_WITH_FALLBACK
+        }
+    }
+}
+
+data class Alarm(
+    val id: String,
+    val hour: Int,
+    val minute: Int,
+    val label: String = "Alarm",
+    val enabled: Boolean = true,
+    val daysOfWeek: Set<DayOfWeek> = emptySet(),
+    val haEnabled: Boolean = true,
+    val exposeHaSensor: Boolean = false,
+    val audioMode: AlarmAudioMode = if (haEnabled) AlarmAudioMode.HA_REMOTE_WITH_FALLBACK else AlarmAudioMode.PHONE_LOCAL,
+    val ringtoneUri: String? = null,
+    val ringtoneTitle: String = "Default Alarm",
+    val snoozeMinutes: Int = 9,
+    val escalationMinutes: Int = 3
+) {
+    fun sensorSlug(): String? = sensorSlugFor(label)
+
+    companion object {
+        const val MAX_EXPOSED_HA_SENSORS = 5
+        const val MAX_SENSOR_SLUG_LENGTH = 32
+
+        fun sensorSlugFor(label: String): String? =
+            label.trim()
+                .lowercase()
+                .replace(Regex("[^a-z0-9]+"), "_")
+                .trim('_')
+                .take(MAX_SENSOR_SLUG_LENGTH)
+                .trim('_')
+                .ifEmpty { null }
+    }
+}
+
+data class ExposedAlarmSensor(
+    val slug: String,
+    val alarmId: String,
+    val label: String,
+    val enabled: Boolean,
+    val haEnabled: Boolean,
+    val audioMode: AlarmAudioMode,
+    val days: List<String>,
+    val nextTrigger: ZonedDateTime?
+)
+
+enum class RingState(val wireName: String) {
+    IDLE("idle"),
+    RINGING("ringing"),
+    SNOOZED("snoozed"),
+    ESCALATING("escalating"),
+    FALLBACK_RINGING("fallback_ringing");
+
+    val isRinging: Boolean
+        get() = this == RINGING || this == ESCALATING || this == FALLBACK_RINGING
+
+    companion object {
+        fun fromWire(value: String?): RingState =
+            entries.firstOrNull { it.wireName == value } ?: IDLE
+    }
+}
+
+enum class AudioSource(val wireName: String) {
+    NONE("none"),
+    HA_REMOTE("ha_remote"),
+    PHONE_LOCAL("phone_local"),
+    BOTH("both");
+
+    companion object {
+        fun fromWire(value: String?): AudioSource = when (value) {
+            "ha_remote", "ha_nest" -> HA_REMOTE
+            "phone_local" -> PHONE_LOCAL
+            "both" -> BOTH
+            else -> NONE
+        }
+    }
+}
+
+enum class NetworkType(val wireName: String) {
+    WIFI("wifi"),
+    CELLULAR("cellular"),
+    VPN("vpn"),
+    NONE("none")
+}
+
+enum class HardwareButtonAction(val wireName: String, val label: String) {
+    SNOOZE("snooze", "Snooze"),
+    SILENCE_LOCAL("silence_local", "Silence Local Audio"),
+    IGNORE("ignore", "Do Nothing");
+
+    companion object {
+        fun fromWire(value: String?): HardwareButtonAction =
+            entries.firstOrNull { it.wireName == value } ?: IGNORE
+    }
+}
+
+data class WakeBoxSettings(
+    val brokerHost: String = "",
+    val brokerPort: Int = 1883,
+    val useTls: Boolean = false,
+    val username: String = "",
+    val password: String = "",
+    val discoveryPrefix: String = "homeassistant",
+    val deviceId: String = "",
+    val deviceName: String = "WakeBox",
+    val entityIdPrefix: String = "wakebox",
+    val allowMqttOffWifi: Boolean = false,
+    val use24HourFormat: Boolean = false,
+    val showSeconds: Boolean = true,
+    val alarmVolumePct: Int = 65,
+    val defaultSnoozeMinutes: Int = 9,
+    val defaultEscalationMinutes: Int = 3,
+    val ackTimeoutMs: Long = 8_000L,
+    val volumeButtonAction: HardwareButtonAction = HardwareButtonAction.SNOOZE,
+    val powerButtonAction: HardwareButtonAction = HardwareButtonAction.IGNORE,
+    val fallbackMinVolumePct: Int = 45,
+    val escalationVolumePct: Int = 85
+) {
+    val brokerUri: String
+        get() {
+            val scheme = if (useTls) "ssl" else "tcp"
+            return "$scheme://${brokerHost.trim()}:$brokerPort"
+        }
+
+    fun normalizedDeviceId(): String =
+        deviceId.trim().lowercase().replace(Regex("[^a-z0-9_]"), "_").trim('_').ifEmpty { "phone" }
+
+    fun normalizedDiscoveryPrefix(): String =
+        discoveryPrefix.trim().trim('/').ifEmpty { "homeassistant" }
+
+    fun normalizedEntityPrefix(): String =
+        entityIdPrefix.trim().lowercase().replace(Regex("[^a-z0-9_]"), "_").trim('_').ifEmpty { "wakebox" }
+}
+
+data class PermissionSnapshot(
+    val exactAlarm: Boolean,
+    val fullScreenIntent: Boolean,
+    val notifications: Boolean,
+    val batteryOptExempt: Boolean
+) {
+    val permissionsOk: Boolean
+        get() = exactAlarm && fullScreenIntent && notifications && batteryOptExempt
+}
+
+data class HealthSnapshot(
+    val timestamp: ZonedDateTime,
+    val appVersion: String,
+    val batteryPct: Int,
+    val isCharging: Boolean,
+    val networkType: NetworkType,
+    val permissions: PermissionSnapshot,
+    val scheduledCount: Int,
+    val nextAlarm: ZonedDateTime?
+)
+
+enum class AlarmEventType(val wireName: String) {
+    RING("ring"),
+    SNOOZE("snooze"),
+    DISMISS("dismiss"),
+    ESCALATE("escalate"),
+    FALLBACK("fallback"),
+    MISSED("missed")
+}
+
+data class AlarmEventPayload(
+    val eventType: AlarmEventType,
+    val eventId: String,
+    val alarmId: String,
+    val alarmLabel: String,
+    val haEnabled: Boolean,
+    val audioMode: AlarmAudioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
+    val scheduledAt: ZonedDateTime?,
+    val firedAt: ZonedDateTime,
+    val snoozeUntil: ZonedDateTime?,
+    val snoozeCount: Int,
+    val reason: String? = null,
+    val mediaUrl: String? = null
+)
+
+data class AckPayload(
+    val schemaVersion: Int,
+    val eventId: String,
+    val handled: Boolean,
+    val reason: String,
+    val responder: String,
+    val timestamp: String
+)
+
+data class RemoteAlarmCommand(
+    val commandId: String,
+    val action: String,
+    val targetSlug: String? = null,
+    val targetAlarmId: String? = null,
+    val label: String? = null,
+    val hour: Int? = null,
+    val minute: Int? = null,
+    val enabled: Boolean? = null
+)
+
+data class StateSnapshotPayload(
+    val state: RingState,
+    val nextAlarm: ZonedDateTime?,
+    val nextAlarmId: String?,
+    val nextAlarmLabel: String?,
+    val nextAlarmHaEnabled: Boolean?,
+    val exposedAlarms: List<ExposedAlarmSensor> = emptyList(),
+    val snoozeUntil: ZonedDateTime?,
+    val snoozeCount: Int,
+    val activeAlarmId: String?,
+    val activeAlarmLabel: String?,
+    val activeEventId: String?,
+    val audioSource: AudioSource,
+    val updatedAt: ZonedDateTime
+)
+
+data class ActiveRingingSession(
+    val alarmId: String,
+    val alarmLabel: String,
+    val haEnabled: Boolean,
+    val audioMode: AlarmAudioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
+    val ringtoneUri: String? = null,
+    val eventId: String,
+    val ringState: RingState,
+    val audioSource: AudioSource,
+    val scheduledAt: ZonedDateTime?,
+    val firedAt: ZonedDateTime,
+    val snoozeMinutes: Int,
+    val escalationMinutes: Int,
+    val snoozeCount: Int,
+    val handshakeNote: String? = null
+)
+
+data class RuntimeAlarmState(
+    val snoozeAlarmId: String? = null,
+    val snoozeUntil: ZonedDateTime? = null,
+    val snoozeCount: Int = 0,
+    val lastPublishedDiscoveryHash: String? = null,
+    val publishedExposedSlugs: Set<String> = emptySet()
+)

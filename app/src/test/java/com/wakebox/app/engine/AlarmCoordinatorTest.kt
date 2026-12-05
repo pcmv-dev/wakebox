@@ -1,0 +1,544 @@
+package com.wakebox.app.engine
+
+import com.wakebox.app.bridge.HaBridge
+import com.wakebox.app.bridge.HandshakeResult
+import com.wakebox.app.data.WakeBoxRepository
+import com.wakebox.app.model.Alarm
+import com.wakebox.app.model.AlarmAudioMode
+import com.wakebox.app.model.AlarmEventPayload
+import com.wakebox.app.model.AlarmEventType
+import com.wakebox.app.model.AudioSource
+import com.wakebox.app.model.ExposedAlarmSensor
+import com.wakebox.app.model.HealthSnapshot
+import com.wakebox.app.model.NetworkType
+import com.wakebox.app.model.PermissionSnapshot
+import com.wakebox.app.model.RemoteAlarmCommand
+import com.wakebox.app.model.RingState
+import com.wakebox.app.model.RuntimeAlarmState
+import com.wakebox.app.model.StateSnapshotPayload
+import com.wakebox.app.model.WakeBoxSettings
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZonedDateTime
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class AlarmCoordinatorTest {
+
+    private val zone = ZoneId.of("America/Chicago")
+    private val fixedInstant = Instant.parse("2026-12-04T11:30:00Z") // 05:30 America/Chicago
+    private val fixedClock = Clock.fixed(fixedInstant, zone)
+    private val configuredSettings = WakeBoxSettings(brokerHost = "192.168.1.50", deviceId = "test_phone")
+
+    @Test
+    fun `acked HA ring keeps local phone silent until escalation timer fires`() = runTest {
+        val workAlarm = Alarm(
+            id = "work",
+            hour = 5,
+            minute = 30,
+            haEnabled = true,
+            audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
+            ringtoneUri = "content://media/custom/alarm.mp3",
+            escalationMinutes = 3
+        )
+        val repo = FakeRepo(listOf(workAlarm), configuredSettings)
+        val scheduler = FakeScheduler()
+        val audio = FakeAudioController()
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        val health = FakeHealthChecker(NetworkType.WIFI)
+        val mediaServer = FakeMediaServer("http://10.1.1.76:42420/alarm_test.mp3")
+
+        val coordinator = AlarmCoordinator(repo, scheduler, audio, bridge, health, this, fixedClock, mediaServer)
+
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+
+        val active = coordinator.activeSession.value
+        assertNotNull(active)
+        assertEquals(RingState.RINGING, active?.ringState)
+        assertEquals(AudioSource.HA_REMOTE, active?.audioSource)
+        assertFalse(audio.isPlaying())
+        assertTrue(mediaServer.running)
+        assertEquals("http://10.1.1.76:42420/alarm_test.mp3", bridge.publishedEvents.first().mediaUrl)
+
+        // Advance past 3 minute escalation timer: phone MUST start local audio even though HA acked.
+        advanceTimeBy(3 * 60_000L + 100L)
+        runCurrent()
+
+        val escalated = coordinator.activeSession.value
+        assertEquals(RingState.ESCALATING, escalated?.ringState)
+        assertEquals(AudioSource.BOTH, escalated?.audioSource)
+        assertTrue(audio.isPlaying())
+        assertTrue(audio.escalated)
+        assertEquals(AlarmEventType.ESCALATE, bridge.publishedEvents.last().eventType)
+
+        coordinator.dismiss("user_swipe")
+        runCurrent()
+        assertFalse(audio.isPlaying())
+        assertFalse(mediaServer.running)
+        assertNull(coordinator.activeSession.value)
+    }
+
+    @Test
+    fun `nack triggers immediate local fallback with configured volume and ringtone`() = runTest {
+        val customUri = "content://media/internal/audio/media/42"
+        val workAlarm = Alarm(
+            id = "work",
+            hour = 5,
+            minute = 30,
+            haEnabled = true,
+            audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
+            ringtoneUri = customUri
+        )
+        val repo = FakeRepo(listOf(workAlarm), configuredSettings.copy(alarmVolumePct = 55))
+        val audio = FakeAudioController()
+        val bridge = FakeHaBridge(HandshakeResult.Nacked("not_home"))
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), audio, bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+
+        val active = coordinator.activeSession.value
+        assertEquals(RingState.FALLBACK_RINGING, active?.ringState)
+        assertEquals(AudioSource.PHONE_LOCAL, active?.audioSource)
+        assertTrue(audio.isPlaying())
+        assertEquals(55, audio.lastVolumePct)
+        assertEquals(customUri, audio.lastRingtoneUri)
+        assertEquals(AlarmEventType.FALLBACK, bridge.publishedEvents.last().eventType)
+
+        coordinator.dismiss()
+    }
+
+    @Test
+    fun `phone local mode with haEnabled true plays immediately AND notifies HA without ACK wait`() = runTest {
+        val customUri = "content://media/internal/audio/media/99"
+        val localWithHa = Alarm(
+            id = "local_ha",
+            hour = 7,
+            minute = 0,
+            haEnabled = true,
+            audioMode = AlarmAudioMode.PHONE_LOCAL,
+            ringtoneUri = customUri
+        )
+        val repo = FakeRepo(listOf(localWithHa), configuredSettings.copy(alarmVolumePct = 70))
+        val audio = FakeAudioController()
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), audio, bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        coordinator.onAlarmFired("local_ha", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+
+        assertEquals(0, bridge.handshakeCount)
+        assertEquals(RingState.RINGING, coordinator.activeSession.value?.ringState)
+        assertEquals(AudioSource.PHONE_LOCAL, coordinator.activeSession.value?.audioSource)
+        assertTrue(audio.isPlaying())
+        assertEquals(70, audio.lastVolumePct)
+        assertEquals(customUri, audio.lastRingtoneUri)
+        assertEquals(AlarmEventType.RING, bridge.publishedEvents.first().eventType)
+        assertTrue(bridge.publishedEvents.first().haEnabled)
+
+        coordinator.dismiss()
+    }
+
+    @Test
+    fun `silent vibrate mode vibrates without starting audio playback`() = runTest {
+        val silentAlarm = Alarm(
+            id = "silent",
+            hour = 7,
+            minute = 0,
+            haEnabled = false,
+            audioMode = AlarmAudioMode.SILENT_VIBRATE_ONLY
+        )
+        val repo = FakeRepo(listOf(silentAlarm), configuredSettings)
+        val audio = FakeAudioController()
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), audio, bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        coordinator.onAlarmFired("silent", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+
+        assertEquals(0, bridge.handshakeCount)
+        assertFalse(audio.isPlaying())
+        assertTrue(audio.vibrateOnlyCalled)
+        assertEquals(AudioSource.NONE, coordinator.activeSession.value?.audioSource)
+
+        coordinator.dismiss()
+    }
+
+    @Test
+    fun `allowMqttOffWifi permits HA handshake over VPN or cellular`() = runTest {
+        val workAlarm = Alarm(
+            id = "work",
+            hour = 5,
+            minute = 30,
+            haEnabled = true,
+            audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK
+        )
+        val repo = FakeRepo(listOf(workAlarm), configuredSettings.copy(allowMqttOffWifi = true))
+        val audio = FakeAudioController()
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), audio, bridge, FakeHealthChecker(NetworkType.VPN), this, fixedClock
+        )
+
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+
+        assertEquals(1, bridge.handshakeCount)
+        assertEquals(AudioSource.HA_REMOTE, coordinator.activeSession.value?.audioSource)
+        assertFalse(audio.isPlaying())
+
+        coordinator.dismiss()
+    }
+
+    @Test
+    fun `blank brokerHost runs offline cleanly with local audio`() = runTest {
+        val workAlarm = Alarm(
+            id = "work",
+            hour = 5,
+            minute = 30,
+            haEnabled = true,
+            audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK
+        )
+        val repo = FakeRepo(listOf(workAlarm), WakeBoxSettings(brokerHost = ""))
+        val audio = FakeAudioController()
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), audio, bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+
+        assertEquals(0, bridge.handshakeCount)
+        assertTrue(audio.isPlaying())
+        assertEquals(RingState.FALLBACK_RINGING, coordinator.activeSession.value?.ringState)
+
+        coordinator.dismiss()
+    }
+
+    @Test
+    fun `snooze preserves exposed alarm base nextTrigger and discovery hash`() = runTest {
+        val workAlarm = Alarm(
+            id = "work",
+            hour = 5,
+            minute = 30,
+            label = "Work",
+            haEnabled = true,
+            exposeHaSensor = true,
+            snoozeMinutes = 9,
+            daysOfWeek = setOf(java.time.DayOfWeek.FRIDAY)
+        )
+        val repo = FakeRepo(
+            listOf(workAlarm),
+            configuredSettings,
+            RuntimeAlarmState(lastPublishedDiscoveryHash = "keep-this-hash")
+        )
+        val scheduler = FakeScheduler()
+        val audio = FakeAudioController()
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        val coordinator = AlarmCoordinator(
+            repo, scheduler, audio, bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+        coordinator.snooze()
+        runCurrent()
+
+        assertNull(coordinator.activeSession.value)
+        assertNotNull(scheduler.snoozeScheduledAt)
+        val snapshot = coordinator.buildStateSnapshot(ZonedDateTime.now(fixedClock))
+        assertEquals(RingState.SNOOZED, snapshot.state)
+        assertEquals(1, snapshot.snoozeCount)
+        assertNotNull(snapshot.snoozeUntil)
+        val workExposed = snapshot.exposedAlarms.firstOrNull { it.slug == "work" }
+        assertNotNull(workExposed)
+        assertEquals(ZonedDateTime.of(2026, 12, 11, 5, 30, 0, 0, zone), workExposed?.nextTrigger)
+        assertEquals("keep-this-hash", repo.runtimeState.value.lastPublishedDiscoveryHash)
+    }
+
+    @Test
+    fun `adding renaming deleting exposed alarm republishes discovery and retries after offline failure`() = runTest {
+        val repo = FakeRepo(emptyList(), configuredSettings)
+        val scheduler = FakeScheduler()
+        val audio = FakeAudioController()
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        val coordinator = AlarmCoordinator(
+            repo, scheduler, audio, bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        // Initial add while broker publish fails -> hash remains null so next sync retries
+        bridge.discoveryResult = Result.failure(IllegalStateException("offline"))
+        val laundry = Alarm(
+            id = "laundry",
+            hour = 18,
+            minute = 0,
+            label = "Laundry",
+            exposeHaSensor = true
+        )
+        coordinator.upsertAlarm(laundry)
+        runCurrent()
+        assertEquals(1, bridge.discoveryPublishCount)
+        assertNull(repo.runtimeState.value.lastPublishedDiscoveryHash)
+
+        // Broker comes back online -> sync retries and records discovery hash + active slugs
+        bridge.discoveryResult = Result.success(Unit)
+        coordinator.syncAlarmsAndPublish()
+        runCurrent()
+        assertEquals(2, bridge.discoveryPublishCount)
+        assertEquals(listOf("laundry"), bridge.lastExposedSlugs)
+        assertEquals(emptyList<String>(), bridge.lastRemovedSlugs)
+        val hashAfterAdd = repo.runtimeState.value.lastPublishedDiscoveryHash
+        assertNotNull(hashAfterAdd)
+        assertEquals(setOf("laundry"), repo.runtimeState.value.publishedExposedSlugs)
+
+        // Toggling off keeps sensor in discovery (no republish), just emits null nextTrigger
+        coordinator.toggleAlarm("laundry", enabled = false)
+        runCurrent()
+        assertEquals(2, bridge.discoveryPublishCount)
+        assertNull(bridge.lastPublishedState?.exposedAlarms?.first()?.nextTrigger)
+
+        // Renaming changes slug -> republishes discovery with new slug and removes old slug
+        coordinator.upsertAlarm(laundry.copy(label = "Dryer", enabled = true))
+        runCurrent()
+        assertEquals(3, bridge.discoveryPublishCount)
+        assertEquals(listOf("dryer"), bridge.lastExposedSlugs)
+        assertEquals(listOf("laundry"), bridge.lastRemovedSlugs)
+        assertEquals(setOf("dryer"), repo.runtimeState.value.publishedExposedSlugs)
+
+        // Deleting removes sensor from discovery via removedExposedSlugs
+        coordinator.deleteAlarm("laundry")
+        runCurrent()
+        assertEquals(4, bridge.discoveryPublishCount)
+        assertTrue(bridge.lastExposedSlugs.isEmpty())
+        assertEquals(listOf("dryer"), bridge.lastRemovedSlugs)
+        assertTrue(repo.runtimeState.value.publishedExposedSlugs.isEmpty())
+    }
+
+    @Test
+    fun `pullAndApplyRemoteCommands updates matching exposed alarm and publishes state`() = runTest {
+        val work = Alarm(
+            id = "work",
+            hour = 5,
+            minute = 40,
+            label = "Work",
+            enabled = true,
+            exposeHaSensor = true
+        )
+        val repo = FakeRepo(listOf(work), configuredSettings)
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        bridge.pendingCommands += RemoteAlarmCommand(
+            commandId = "ha-1",
+            action = "upsert_alarm",
+            targetSlug = "work",
+            hour = 7,
+            minute = 30,
+            enabled = true
+        )
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        val applied = coordinator.pullAndApplyRemoteCommands()
+        runCurrent()
+
+        assertEquals(1, applied)
+        val updated = repo.alarms.value.first()
+        assertEquals(7, updated.hour)
+        assertEquals(30, updated.minute)
+        assertTrue(updated.enabled)
+        assertEquals(ZonedDateTime.of(2026, 12, 4, 7, 30, 0, 0, zone), bridge.lastPublishedState?.nextAlarm)
+    }
+
+    @Test
+    fun `late wake emits missed event and plays local audio immediately`() = runTest {
+        val workAlarm = Alarm(id = "work", hour = 5, minute = 30, haEnabled = true)
+        val repo = FakeRepo(listOf(workAlarm), configuredSettings)
+        val audio = FakeAudioController()
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), audio, bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        val threeMinutesAgo = fixedInstant.minusSeconds(180).toEpochMilli()
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = threeMinutesAgo)
+        runCurrent()
+
+        assertEquals(0, bridge.handshakeCount)
+        assertTrue(audio.isPlaying())
+        assertEquals(AlarmEventType.MISSED, bridge.publishedEvents.last().eventType)
+
+        coordinator.dismiss()
+    }
+
+    private class FakeRepo(
+        initialAlarms: List<Alarm>,
+        initialSettings: WakeBoxSettings = WakeBoxSettings(),
+        initialRuntimeState: RuntimeAlarmState = RuntimeAlarmState()
+    ) : WakeBoxRepository {
+        private val _alarms = MutableStateFlow(initialAlarms)
+        override val alarms: StateFlow<List<Alarm>> = _alarms
+
+        private val _settings = MutableStateFlow(initialSettings)
+        override val settings: StateFlow<WakeBoxSettings> = _settings
+
+        private val _runtime = MutableStateFlow(initialRuntimeState)
+        override val runtimeState: StateFlow<RuntimeAlarmState> = _runtime
+
+        override suspend fun saveAlarms(alarms: List<Alarm>) {
+            _alarms.value = alarms
+        }
+
+        override suspend fun updateSettings(settings: WakeBoxSettings) {
+            _settings.value = settings
+        }
+
+        override suspend fun updateRuntimeState(runtimeState: RuntimeAlarmState) {
+            _runtime.value = runtimeState
+        }
+    }
+
+    private class FakeScheduler : AlarmScheduler {
+        var snoozeScheduledAt: ZonedDateTime? = null
+        override fun scheduleAlarm(alarm: Alarm, triggerAt: ZonedDateTime) = Unit
+        override fun cancelAlarm(alarmId: String) = Unit
+        override fun scheduleSnooze(alarmId: String, triggerAt: ZonedDateTime) {
+            snoozeScheduledAt = triggerAt
+        }
+        override fun cancelSnooze() {
+            snoozeScheduledAt = null
+        }
+        override fun rescheduleAll(alarms: List<Alarm>, runtimeState: RuntimeAlarmState, now: ZonedDateTime): Int =
+            alarms.count { it.enabled }
+    }
+
+    private class FakeAudioController : AlarmAudioController {
+        private var playing = false
+        var escalated = false
+        var vibrateOnlyCalled = false
+        var lastVolumePct: Int? = null
+        var lastRingtoneUri: String? = null
+
+        override fun startLocalLoop(volumePct: Int, ringtoneUri: String?) {
+            playing = true
+            lastVolumePct = volumePct
+            lastRingtoneUri = ringtoneUri
+        }
+
+        override fun startVibrateOnly() {
+            vibrateOnlyCalled = true
+            playing = false
+        }
+
+        override fun escalateVolume(escalationVolumePct: Int, ringtoneUri: String?) {
+            playing = true
+            escalated = true
+            lastVolumePct = escalationVolumePct
+            lastRingtoneUri = ringtoneUri
+        }
+
+        override fun previewRingtone(ringtoneUri: String?, volumePct: Int) = Unit
+        override fun stopPreview() = Unit
+
+        override fun stop() {
+            playing = false
+        }
+
+        override fun isPlaying(): Boolean = playing
+    }
+
+    private class FakeHealthChecker(private val network: NetworkType) : PermissionHealthChecker {
+        override fun permissions() = PermissionSnapshot(true, true, true, true)
+        override fun networkType(): NetworkType = network
+        override fun snapshot(scheduledCount: Int, nextAlarm: ZonedDateTime?, now: ZonedDateTime) =
+            HealthSnapshot(now, "0.1.0", 90, true, network, permissions(), scheduledCount, nextAlarm)
+    }
+
+    private class FakeHaBridge(private val handshakeResult: HandshakeResult) : HaBridge {
+        var handshakeCount = 0
+        var discoveryPublishCount = 0
+        var discoveryResult: Result<Unit> = Result.success(Unit)
+        var lastExposedSlugs: List<String> = emptyList()
+        var lastRemovedSlugs: List<String> = emptyList()
+        var lastPublishedState: StateSnapshotPayload? = null
+        val publishedEvents = mutableListOf<AlarmEventPayload>()
+        val pendingCommands = mutableListOf<RemoteAlarmCommand>()
+
+        override suspend fun publishDiscovery(
+            settings: WakeBoxSettings,
+            appVersion: String,
+            exposedAlarms: List<ExposedAlarmSensor>,
+            removedExposedSlugs: List<String>
+        ): Result<Unit> {
+            discoveryPublishCount++
+            lastExposedSlugs = exposedAlarms.map { it.slug }
+            lastRemovedSlugs = removedExposedSlugs
+            return discoveryResult
+        }
+
+        override suspend fun publishState(settings: WakeBoxSettings, state: StateSnapshotPayload): Result<Unit> {
+            lastPublishedState = state
+            return Result.success(Unit)
+        }
+        override suspend fun publishHealth(settings: WakeBoxSettings, health: HealthSnapshot) = Result.success(Unit)
+        override suspend fun runRingHandshake(
+            settings: WakeBoxSettings,
+            ringEvent: AlarmEventPayload,
+            statePayload: StateSnapshotPayload,
+            ackTimeoutMs: Long
+        ): HandshakeResult {
+            handshakeCount++
+            publishedEvents += ringEvent
+            return handshakeResult
+        }
+
+        override suspend fun publishEventWithRetry(
+            settings: WakeBoxSettings,
+            event: AlarmEventPayload,
+            statePayload: StateSnapshotPayload,
+            retryWindowMs: Long
+        ): Result<Unit> {
+            publishedEvents += event
+            return Result.success(Unit)
+        }
+
+        override suspend fun testConnection(settings: WakeBoxSettings) = Result.success("ok")
+
+        override suspend fun fetchPendingCommandsAndClear(settings: WakeBoxSettings): Result<List<RemoteAlarmCommand>> {
+            val copy = pendingCommands.toList()
+            pendingCommands.clear()
+            return Result.success(copy)
+        }
+    }
+
+    private class FakeMediaServer(private val url: String) : RingtoneMediaServer {
+        var running = false
+        override fun startFor(ringtoneUri: String?): String? {
+            running = true
+            return url
+        }
+
+        override fun stop() {
+            running = false
+        }
+    }
+}
