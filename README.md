@@ -64,5 +64,6 @@ By default, WakeBox uses Android's built-in alarm ringtone when no sound is pick
 ---
 
 ## Documentation
+- [Development Workflow](docs/dev-workflow.md)
 - [MQTT & HA Discovery Contract](docs/mqtt-contract.md)
 - [UI & ViewModel Contract](docs/ui-contract.md)
