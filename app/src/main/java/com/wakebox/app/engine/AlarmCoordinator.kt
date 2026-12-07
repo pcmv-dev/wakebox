@@ -250,7 +250,23 @@ class AlarmCoordinator(
     }
 
     suspend fun updateSettings(newSettings: WakeBoxSettings) {
+        val prev = repository.settings.value
         repository.updateSettings(newSettings)
+        if (prev.publishHaDiscovery && !newSettings.publishHaDiscovery) {
+            val runtime = repository.runtimeState.value
+            val alarmSlugs = (runtime.publishedExposedSlugs + repository.alarms.value.mapNotNull { it.sensorSlug() }).distinct()
+            val timerSlugs = (runtime.publishedTimerSlugs + repository.timers.value.mapNotNull { it.sensorSlug() }).distinct()
+            if (canReachMqtt(newSettings, healthChecker.networkType())) {
+                haBridge.clearDiscovery(newSettings, alarmSlugs, timerSlugs)
+            }
+            repository.updateRuntimeState(
+                runtime.copy(
+                    lastPublishedDiscoveryHash = "",
+                    publishedExposedSlugs = emptySet(),
+                    publishedTimerSlugs = emptySet()
+                )
+            )
+        }
         syncAlarmsAndPublish()
     }
 

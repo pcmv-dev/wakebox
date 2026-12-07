@@ -28,6 +28,11 @@ interface HaBridge {
         exposedTimers: List<ExposedTimerSensor> = emptyList(),
         removedTimerSlugs: List<String> = emptyList()
     ): Result<Unit>
+    suspend fun clearDiscovery(
+        settings: WakeBoxSettings,
+        alarmSlugs: List<String> = emptyList(),
+        timerSlugs: List<String> = emptyList()
+    ): Result<Unit> = Result.success(Unit)
     suspend fun publishState(settings: WakeBoxSettings, state: StateSnapshotPayload): Result<Unit>
     suspend fun publishHealth(settings: WakeBoxSettings, health: HealthSnapshot): Result<Unit>
     suspend fun runRingHandshake(

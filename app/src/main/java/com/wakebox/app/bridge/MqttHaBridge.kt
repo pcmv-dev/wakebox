@@ -90,6 +90,30 @@ class MqttHaBridge : HaBridge {
             }
         }
 
+    override suspend fun clearDiscovery(
+        settings: WakeBoxSettings,
+        alarmSlugs: List<String>,
+        timerSlugs: List<String>
+    ): Result<Unit> =
+        withContext(Dispatchers.IO) {
+            if (settings.brokerHost.isBlank()) {
+                return@withContext Result.success(Unit)
+            }
+            runCatching {
+                val deviceId = settings.normalizedDeviceId()
+                val discoveryPrefix = settings.normalizedDiscoveryPrefix()
+                withClient(settings) { client ->
+                    publishMessage(client, ContractJson.discoveryTopic(discoveryPrefix, deviceId), "", retained = true)
+                    alarmSlugs.distinct().forEach { slug ->
+                        publishMessage(client, ContractJson.exposedAlarmDiscoveryTopic(discoveryPrefix, deviceId, slug), "", retained = true)
+                    }
+                    timerSlugs.distinct().forEach { slug ->
+                        publishMessage(client, ContractJson.exposedTimerDiscoveryTopic(discoveryPrefix, deviceId, slug), "", retained = true)
+                    }
+                }
+            }
+        }
+
     override suspend fun publishState(settings: WakeBoxSettings, state: StateSnapshotPayload): Result<Unit> =
         withContext(Dispatchers.IO) {
             if (settings.brokerHost.isBlank()) {

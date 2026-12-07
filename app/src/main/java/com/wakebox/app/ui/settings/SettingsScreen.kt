@@ -119,7 +119,7 @@ private fun SettingsHome(state: MainUiState, actions: WakeBoxActions, open: (Set
     val connection = if (s.brokerHost.isBlank()) "Offline mode" else "${s.brokerHost}:${s.brokerPort}"
     val tiles = listOf(
         Tile(SettingsPage.CONNECTION, Icons.AutoMirrored.Filled.Send, "Connection", connection),
-        Tile(SettingsPage.DEVICE, Icons.Default.Phone, "Device", "${s.deviceName} · ${s.normalizedEntityPrefix()}"),
+        Tile(SettingsPage.DEVICE, Icons.Default.Phone, "Device", "${s.deviceName} · ${if (s.publishHaDiscovery) "MQTT Discovery" else "HA Integration"}"),
         Tile(SettingsPage.CLOCK, Icons.Default.DateRange, "Clock", "${if (s.use24HourFormat) "24-hour" else "12-hour"} · seconds ${if (s.showSeconds) "on" else "off"}"),
         Tile(SettingsPage.SOUND, Icons.Default.Notifications, "Sound", "Volume ${s.alarmVolumePct}%"),
         Tile(SettingsPage.SNOOZE, Icons.Default.Refresh, "Snooze", "${s.defaultSnoozeMinutes} min · escalate after ${s.defaultEscalationMinutes}"),
@@ -439,6 +439,19 @@ private fun DevicePage(state: MainUiState, actions: WakeBoxActions, onBack: () -
                 modifier = Modifier.padding(top = 2.dp)
             )
         }
+        SectionLabel("Home Assistant Mode")
+        OptionCard(
+            title = "WakeBox HA Integration (Recommended)",
+            subtitle = "Uses the WakeBox custom integration for 2-way switch/time entities. Switching here clears any old MQTT Discovery device.",
+            selected = !publishDiscovery,
+            onClick = { publishDiscovery = false }
+        )
+        OptionCard(
+            title = "MQTT Discovery Only",
+            subtitle = "No custom integration needed. Auto-creates read-only sensors via Home Assistant's built-in MQTT integration.",
+            selected = publishDiscovery,
+            onClick = { publishDiscovery = true }
+        )
         WbCard(onClick = { advancedOpen = !advancedOpen }) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -454,12 +467,6 @@ private fun DevicePage(state: MainUiState, actions: WakeBoxActions, onBack: () -
             )
         }
         if (advancedOpen) {
-            SwitchRow(
-                title = "Publish HA MQTT Discovery",
-                subtitle = "Disable when using the WakeBox HA custom integration to avoid duplicate entities.",
-                checked = publishDiscovery,
-                onChange = { publishDiscovery = it }
-            )
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 WbTextField("Discovery prefix", discovery, { discovery = it }, Modifier.weight(1f))
                 WbTextField("Entity prefix", entity, { entity = it }, Modifier.weight(1f))

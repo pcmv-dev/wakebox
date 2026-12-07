@@ -45,7 +45,7 @@ class AlarmCoordinatorTest {
     private val zone = ZoneId.of("America/Chicago")
     private val fixedInstant = Instant.parse("2026-12-04T11:30:00Z") // 05:30 America/Chicago
     private val fixedClock = Clock.fixed(fixedInstant, zone)
-    private val configuredSettings = WakeBoxSettings(brokerHost = "192.168.1.50", deviceId = "test_phone")
+    private val configuredSettings = WakeBoxSettings(brokerHost = "192.168.1.50", deviceId = "test_phone", publishHaDiscovery = true)
 
     @Test
     fun `acked HA ring keeps local phone silent until escalation timer fires`() = runTest {
@@ -431,6 +431,31 @@ class AlarmCoordinatorTest {
     }
 
     @Test
+    fun `switching HA mode clears or publishes discovery automatically`() = runTest {
+        val work = Alarm(id = "work", hour = 5, minute = 30, label = "Work", haEnabled = true)
+        val nap = WakeTimer(id = "timer_nap", label = "Nap Time", durationSeconds = 1800L, haEnabled = true)
+        val repo = FakeRepo(listOf(work), configuredSettings.copy(publishHaDiscovery = false), initialTimers = listOf(nap))
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        // Switching to MQTT Discovery Only publishes discovery immediately
+        coordinator.updateSettings(repo.settings.value.copy(publishHaDiscovery = true))
+        runCurrent()
+        assertEquals(1, bridge.discoveryPublishCount)
+        assertEquals(listOf("work"), bridge.lastExposedSlugs)
+
+        // Switching back to HA Integration clears retained discovery topics and resets runtime state
+        coordinator.updateSettings(repo.settings.value.copy(publishHaDiscovery = false))
+        runCurrent()
+        assertEquals(1, bridge.clearDiscoveryCount)
+        assertEquals(listOf("work"), bridge.lastClearedAlarmSlugs)
+        assertEquals(listOf("nap_time"), bridge.lastClearedTimerSlugs)
+        assertEquals("", repo.runtimeState.value.lastPublishedDiscoveryHash)
+    }
+
+    @Test
     fun `late wake emits missed event and plays local audio immediately`() = runTest {
         val workAlarm = Alarm(id = "work", hour = 5, minute = 30, haEnabled = true)
         val repo = FakeRepo(listOf(workAlarm), configuredSettings)
@@ -703,6 +728,9 @@ class AlarmCoordinatorTest {
     private class FakeHaBridge(private val handshakeResult: HandshakeResult) : HaBridge {
         var handshakeCount = 0
         var discoveryPublishCount = 0
+        var clearDiscoveryCount = 0
+        var lastClearedAlarmSlugs: List<String> = emptyList()
+        var lastClearedTimerSlugs: List<String> = emptyList()
         var discoveryResult: Result<Unit> = Result.success(Unit)
         var lastExposedSlugs: List<String> = emptyList()
         var lastRemovedSlugs: List<String> = emptyList()
@@ -726,6 +754,17 @@ class AlarmCoordinatorTest {
             lastExposedTimerSlugs = exposedTimers.map { it.slug }
             lastRemovedTimerSlugs = removedTimerSlugs
             return discoveryResult
+        }
+
+        override suspend fun clearDiscovery(
+            settings: WakeBoxSettings,
+            alarmSlugs: List<String>,
+            timerSlugs: List<String>
+        ): Result<Unit> {
+            clearDiscoveryCount++
+            lastClearedAlarmSlugs = alarmSlugs
+            lastClearedTimerSlugs = timerSlugs
+            return Result.success(Unit)
         }
 
         override suspend fun publishState(settings: WakeBoxSettings, state: StateSnapshotPayload): Result<Unit> {

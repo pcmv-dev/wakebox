@@ -198,7 +198,7 @@ data class WakeBoxSettings(
     val deviceId: String = "",
     val deviceName: String = "WakeBox",
     val entityIdPrefix: String = "wakebox",
-    val publishHaDiscovery: Boolean = true,
+    val publishHaDiscovery: Boolean = false,
     val allowMqttOffWifi: Boolean = false,
     val use24HourFormat: Boolean = false,
     val showSeconds: Boolean = true,
