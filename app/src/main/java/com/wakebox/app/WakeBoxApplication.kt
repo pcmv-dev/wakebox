@@ -12,6 +12,7 @@ import com.wakebox.app.engine.AndroidAlarmScheduler
 import com.wakebox.app.engine.AndroidPermissionHealthChecker
 import com.wakebox.app.engine.AndroidRingtoneMediaServer
 import com.wakebox.app.service.AndroidTimerNotifier
+import com.wakebox.app.service.CommandSyncWorker
 import com.wakebox.app.service.HeartbeatWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,6 +68,7 @@ class WakeBoxApplication : Application() {
         val userManager = getSystemService(Context.USER_SERVICE) as UserManager
         if (userManager.isUserUnlocked) {
             runCatching { HeartbeatWorker.schedule(this) }
+            runCatching { CommandSyncWorker.schedule(this) }
         }
     }
 }

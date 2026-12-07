@@ -270,10 +270,10 @@ class MqttHaBridge : HaBridge {
                 if (raw.isNullOrBlank()) {
                     return@withContext Result.success(emptyList())
                 }
-                val cmd = ContractJson.decodeCommand(raw)
+                val cmds = ContractJson.decodeCommands(raw)
                 // Clear retained command once consumed so it never replays.
                 publishMessage(client, topic, "", retained = true)
-                Result.success(listOfNotNull(cmd))
+                Result.success(cmds)
             } catch (t: Throwable) {
                 Result.failure(t)
             } finally {

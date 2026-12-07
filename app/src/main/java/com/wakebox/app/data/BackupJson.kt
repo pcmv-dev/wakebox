@@ -161,6 +161,7 @@ object BackupJson {
         put("deviceId", settings.deviceId)
         put("deviceName", settings.deviceName)
         put("entityIdPrefix", settings.entityIdPrefix)
+        put("publishHaDiscovery", settings.publishHaDiscovery)
         put("allowMqttOffWifi", settings.allowMqttOffWifi)
         put("use24HourFormat", settings.use24HourFormat)
         put("showSeconds", settings.showSeconds)
@@ -187,6 +188,7 @@ object BackupJson {
             deviceId = o.optString("deviceId", defaultDeviceId).ifBlank { defaultDeviceId },
             deviceName = o.optString("deviceName", "WakeBox"),
             entityIdPrefix = o.optString("entityIdPrefix", "wakebox"),
+            publishHaDiscovery = o.optBoolean("publishHaDiscovery", true),
             allowMqttOffWifi = o.optBoolean("allowMqttOffWifi", false),
             use24HourFormat = o.optBoolean("use24HourFormat", false),
             showSeconds = o.optBoolean("showSeconds", true),

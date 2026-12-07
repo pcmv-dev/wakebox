@@ -13,6 +13,7 @@ import com.wakebox.app.model.WakeTimer
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
+import java.time.DayOfWeek
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 
@@ -67,18 +68,25 @@ object ContractJson {
         val exposedObj = JSONObject()
         payload.exposedAlarms.take(Alarm.MAX_EXPOSED_HA_SENSORS).forEach { sensor ->
             exposedObj.put(sensor.slug, JSONObject().apply {
+                put("id", sensor.alarmId)
                 put("next_trigger", formatTimestamp(sensor.nextTrigger))
                 put("label", sensor.label)
+                put("hour", sensor.hour)
+                put("minute", sensor.minute)
                 put("enabled", sensor.enabled)
+                put("skipped", sensor.skipped)
                 put("ha_enabled", sensor.haEnabled)
                 put("audio_mode", sensor.audioMode.wireName)
                 put("days", JSONArray(sensor.days))
+                put("snooze_minutes", sensor.snoozeMinutes)
+                put("escalation_minutes", sensor.escalationMinutes)
             })
         }
         put("exposed_alarms", exposedObj)
         val timersObj = JSONObject()
         payload.exposedTimers.take(WakeTimer.MAX_EXPOSED_HA_SENSORS).forEach { timer ->
             timersObj.put(timer.slug, JSONObject().apply {
+                put("id", timer.timerId)
                 put("ends_at", formatTimestamp(timer.endsAt))
                 put("label", timer.label)
                 put("status", timer.status.wireName)
@@ -147,22 +155,90 @@ object ContractJson {
         )
     }.getOrNull()
 
-    fun decodeCommand(rawJson: String): RemoteAlarmCommand? = runCatching {
-        if (rawJson.isBlank()) return null
-        val obj = JSONObject(rawJson)
+    fun decodeCommand(rawJson: String): RemoteAlarmCommand? =
+        decodeCommands(rawJson).firstOrNull()
+
+    /**
+     * Decodes a `wakebox/<device_id>/cmd` payload. Supports:
+     * - a single command JSON object `{ "action": ... }`
+     * - a JSON array of command objects `[ { "action": ... }, ... ]`
+     * - a wrapper object `{ "commands": [ ... ] }`
+     */
+    fun decodeCommands(rawJson: String): List<RemoteAlarmCommand> = runCatching {
+        val trimmed = rawJson.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        if (trimmed.startsWith("[")) {
+            val arr = JSONArray(trimmed)
+            return List(arr.length()) { idx -> arr.optJSONObject(idx) }
+                .mapNotNull { it?.let(::decodeCommandObject) }
+        }
+        val obj = JSONObject(trimmed)
+        if (obj.has("commands") && obj.optJSONArray("commands") != null) {
+            val arr = obj.getJSONArray("commands")
+            return List(arr.length()) { idx -> arr.optJSONObject(idx) }
+                .mapNotNull { it?.let(::decodeCommandObject) }
+        }
+        listOfNotNull(decodeCommandObject(obj))
+    }.getOrElse { emptyList() }
+
+    private fun decodeCommandObject(obj: JSONObject): RemoteAlarmCommand? {
         val action = obj.optString("action", "").trim()
         if (action.isEmpty()) return null
-        RemoteAlarmCommand(
+        val days: Set<DayOfWeek>? = if (obj.has("days") && !obj.isNull("days")) {
+            val arr = obj.optJSONArray("days")
+            if (arr != null) {
+                buildSet {
+                    for (i in 0 until arr.length()) {
+                        parseDayOfWeek(arr.opt(i))?.let(::add)
+                    }
+                }
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        val audioMode = obj.optString("audio_mode", "").trim().takeIf { it.isNotEmpty() }?.let {
+            AlarmAudioMode.fromWire(it)
+        }
+        val haEnabled = if (obj.has("ha_enabled") && !obj.isNull("ha_enabled")) obj.getBoolean("ha_enabled") else null
+        return RemoteAlarmCommand(
             commandId = obj.optString("command_id", ""),
             action = action,
             targetSlug = obj.optString("target_slug", "").ifBlank { null },
             targetAlarmId = obj.optString("target_alarm_id", "").ifBlank { null },
+            targetTimerId = obj.optString("target_timer_id", "").ifBlank { null },
             label = obj.optString("label", "").ifBlank { null },
             hour = if (obj.has("hour") && !obj.isNull("hour")) obj.getInt("hour") else null,
             minute = if (obj.has("minute") && !obj.isNull("minute")) obj.getInt("minute") else null,
-            enabled = if (obj.has("enabled") && !obj.isNull("enabled")) obj.getBoolean("enabled") else null
+            enabled = if (obj.has("enabled") && !obj.isNull("enabled")) obj.getBoolean("enabled") else null,
+            days = days,
+            skipNext = if (obj.has("skip_next") && !obj.isNull("skip_next")) obj.getBoolean("skip_next") else null,
+            snoozeMinutes = if (obj.has("snooze_minutes") && !obj.isNull("snooze_minutes")) obj.getInt("snooze_minutes") else null,
+            escalationMinutes = if (obj.has("escalation_minutes") && !obj.isNull("escalation_minutes")) obj.getInt("escalation_minutes") else null,
+            haEnabled = haEnabled,
+            audioMode = audioMode,
+            durationSeconds = if (obj.has("duration_s") && !obj.isNull("duration_s")) obj.getLong("duration_s") else null
         )
-    }.getOrNull()
+    }
+
+    private fun parseDayOfWeek(raw: Any?): DayOfWeek? = when (raw) {
+        is Number -> {
+            val v = raw.toInt()
+            if (v in 1..7) DayOfWeek.of(v) else null
+        }
+        is String -> when (raw.trim().lowercase()) {
+            "mon", "monday", "1" -> DayOfWeek.MONDAY
+            "tue", "tuesday", "2" -> DayOfWeek.TUESDAY
+            "wed", "wednesday", "3" -> DayOfWeek.WEDNESDAY
+            "thu", "thursday", "4" -> DayOfWeek.THURSDAY
+            "fri", "friday", "5" -> DayOfWeek.FRIDAY
+            "sat", "saturday", "6" -> DayOfWeek.SATURDAY
+            "sun", "sunday", "7" -> DayOfWeek.SUNDAY
+            else -> null
+        }
+        else -> null
+    }
 
     fun encodeDiscovery(
         deviceId: String,

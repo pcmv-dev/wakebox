@@ -375,6 +375,62 @@ class AlarmCoordinatorTest {
     }
 
     @Test
+    fun `pullAndApplyRemoteCommands handles batch skip_next, rich alarm fields, and timer commands`() = runTest {
+        val work = Alarm(
+            id = "work",
+            hour = 5,
+            minute = 30,
+            label = "Work",
+            enabled = true,
+            daysOfWeek = setOf(DayOfWeek.FRIDAY, DayOfWeek.MONDAY),
+            exposeHaSensor = true
+        )
+        val nap = WakeTimer(
+            id = "timer_nap",
+            label = "Nap Time",
+            durationSeconds = 1800L,
+            exposeHaSensor = true
+        )
+        val repo = FakeRepo(listOf(work), configuredSettings, initialTimers = listOf(nap))
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        bridge.pendingCommands += listOf(
+            RemoteAlarmCommand(
+                commandId = "c1",
+                action = "upsert_alarm",
+                targetSlug = "work",
+                snoozeMinutes = 12,
+                escalationMinutes = 5,
+                audioMode = AlarmAudioMode.PHONE_LOCAL,
+                skipNext = true
+            ),
+            RemoteAlarmCommand(
+                commandId = "c2",
+                action = "timer_start",
+                targetSlug = "nap_time",
+                durationSeconds = 900L
+            )
+        )
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        val applied = coordinator.pullAndApplyRemoteCommands()
+        runCurrent()
+
+        assertEquals(2, applied)
+        val updatedAlarm = repo.alarms.value.first()
+        assertEquals(12, updatedAlarm.snoozeMinutes)
+        assertEquals(5, updatedAlarm.escalationMinutes)
+        assertEquals(AlarmAudioMode.PHONE_LOCAL, updatedAlarm.audioMode)
+        assertNotNull(updatedAlarm.skippedTriggerEpochMillis)
+
+        val updatedTimer = repo.timers.value.first()
+        assertEquals(TimerStatus.RUNNING, updatedTimer.status)
+        assertEquals(900L, updatedTimer.durationSeconds)
+        assertEquals(fixedInstant.plusSeconds(900L), updatedTimer.endsAt?.toInstant())
+    }
+
+    @Test
     fun `late wake emits missed event and plays local audio immediately`() = runTest {
         val workAlarm = Alarm(id = "work", hour = 5, minute = 30, haEnabled = true)
         val repo = FakeRepo(listOf(workAlarm), configuredSettings)

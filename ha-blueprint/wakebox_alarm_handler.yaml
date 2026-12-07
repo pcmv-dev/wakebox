@@ -38,7 +38,6 @@ blueprint:
           multiple: true
           filter:
             - domain: sensor
-              integration: mqtt
               device_class: timestamp
     exclude_sensors:
       name: Exclude Alarms / Timers (Optional)
@@ -50,7 +49,6 @@ blueprint:
           multiple: true
           filter:
             - domain: sensor
-              integration: mqtt
               device_class: timestamp
     person_entity:
       name: Person Entity (Optional)

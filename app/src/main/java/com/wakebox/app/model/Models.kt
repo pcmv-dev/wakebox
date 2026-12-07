@@ -130,7 +130,12 @@ data class ExposedAlarmSensor(
     val haEnabled: Boolean,
     val audioMode: AlarmAudioMode,
     val days: List<String>,
-    val nextTrigger: ZonedDateTime?
+    val nextTrigger: ZonedDateTime?,
+    val hour: Int = nextTrigger?.hour ?: 7,
+    val minute: Int = nextTrigger?.minute ?: 0,
+    val skipped: Boolean = false,
+    val snoozeMinutes: Int = 9,
+    val escalationMinutes: Int = 3
 )
 
 enum class RingState(val wireName: String) {
@@ -193,6 +198,7 @@ data class WakeBoxSettings(
     val deviceId: String = "",
     val deviceName: String = "WakeBox",
     val entityIdPrefix: String = "wakebox",
+    val publishHaDiscovery: Boolean = true,
     val allowMqttOffWifi: Boolean = false,
     val use24HourFormat: Boolean = false,
     val showSeconds: Boolean = true,
@@ -281,10 +287,18 @@ data class RemoteAlarmCommand(
     val action: String,
     val targetSlug: String? = null,
     val targetAlarmId: String? = null,
+    val targetTimerId: String? = null,
     val label: String? = null,
     val hour: Int? = null,
     val minute: Int? = null,
-    val enabled: Boolean? = null
+    val enabled: Boolean? = null,
+    val days: Set<DayOfWeek>? = null,
+    val skipNext: Boolean? = null,
+    val snoozeMinutes: Int? = null,
+    val escalationMinutes: Int? = null,
+    val haEnabled: Boolean? = null,
+    val audioMode: AlarmAudioMode? = null,
+    val durationSeconds: Long? = null
 )
 
 data class StateSnapshotPayload(

@@ -73,7 +73,12 @@ object NextTriggerCalculator {
                 haEnabled = alarm.haEnabled,
                 audioMode = alarm.audioMode,
                 days = days,
-                nextTrigger = nextTriggerFor(alarm, now)
+                nextTrigger = nextTriggerFor(alarm, now),
+                hour = alarm.hour,
+                minute = alarm.minute,
+                skipped = isNextSkipped(alarm, now),
+                snoozeMinutes = alarm.snoozeMinutes,
+                escalationMinutes = alarm.escalationMinutes
             )
             if (result.size >= Alarm.MAX_EXPOSED_HA_SENSORS) break
         }

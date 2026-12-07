@@ -409,6 +409,7 @@ private fun DevicePage(state: MainUiState, actions: WakeBoxActions, onBack: () -
     var name by remember(cur) { mutableStateOf(cur.deviceName) }
     var discovery by remember(cur) { mutableStateOf(cur.discoveryPrefix) }
     var entity by remember(cur) { mutableStateOf(cur.entityIdPrefix) }
+    var publishDiscovery by remember(cur) { mutableStateOf(cur.publishHaDiscovery) }
     var ack by remember(cur) { mutableStateOf(cur.ackTimeoutMs.toString()) }
     var advancedOpen by rememberSaveable { mutableStateOf(false) }
 
@@ -416,6 +417,7 @@ private fun DevicePage(state: MainUiState, actions: WakeBoxActions, onBack: () -
         deviceName = name.trim().ifBlank { "WakeBox" },
         discoveryPrefix = discovery.trim().ifBlank { "homeassistant" },
         entityIdPrefix = entity.trim().ifBlank { "wakebox" },
+        publishHaDiscovery = publishDiscovery,
         ackTimeoutMs = (ack.toLongOrNull() ?: 8_000L).coerceIn(1_000L, 30_000L)
     )
 
@@ -452,6 +454,12 @@ private fun DevicePage(state: MainUiState, actions: WakeBoxActions, onBack: () -
             )
         }
         if (advancedOpen) {
+            SwitchRow(
+                title = "Publish HA MQTT Discovery",
+                subtitle = "Disable when using the WakeBox HA custom integration to avoid duplicate entities.",
+                checked = publishDiscovery,
+                onChange = { publishDiscovery = it }
+            )
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 WbTextField("Discovery prefix", discovery, { discovery = it }, Modifier.weight(1f))
                 WbTextField("Entity prefix", entity, { entity = it }, Modifier.weight(1f))

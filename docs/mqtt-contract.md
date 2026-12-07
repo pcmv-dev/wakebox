@@ -27,7 +27,7 @@ Status: locked specification (v1). Last updated: 2026-12-03.
 | `wakebox/<device_id>/health` | App → HA | `true` | `1` | Periodic `WorkManager` heartbeat & permission health snapshot |
 | `wakebox/<device_id>/event` | App → HA | `false` | `1` | Real-time lifecycle events (`ring`, `snooze`, `dismiss`, `escalate`, `fallback`, `missed`) |
 | `wakebox/<device_id>/ack` | HA → App | `false` | `1` | Real-time ACK/NACK from HA correlated by `event_id` |
-| `wakebox/<device_id>/cmd` | HA → App | `true` | `1` | Retained 2-way alarm command (`upsert_alarm`, `toggle_alarm`, `delete_alarm`), consumed and cleared on app open or periodic heartbeat (zero extra battery) |
+| `wakebox/<device_id>/cmd` | HA → App | `true` | `1` | Retained 2-way command(s) (single object, JSON array, or `{"commands": [...]}`) for alarms (`upsert_alarm`, `toggle_alarm`, `skip_next`, `delete_alarm`) and timers (`timer_start`, `timer_pause`, `timer_cancel`, `timer_delete`), consumed and cleared on app open or 15-min `WorkManager` poll (zero idle socket) |
 
 ---
 
@@ -477,6 +477,7 @@ sequenceDiagram
 | `HA_CAST_PLAYING_TIMEOUT_S` | `6` | HA aborts Cast wait & sends NACK `nest_failed` at 6 s so phone falls back cleanly before 8 s |
 | `DISMISS_PUBLISH_RETRY_MS` | `10000` | Retry QoS 1 dismiss/snooze publish on a brief Wi-Fi blip |
 | `HEARTBEAT_INTERVAL_HOURS` | `2` | `WorkManager` periodic health publish (HA alerts if stale > 6 h or `permission_health` turns `on`) |
+| `COMMAND_POLL_INTERVAL_MINUTES` | `15` | `WorkManager` (`NetworkType.CONNECTED`) periodic `cmd` poll |
 | `DEFAULT_SNOOZE_MINUTES` | `9` | Configurable per alarm or globally |
 | `DEFAULT_ESCALATION_MINUTES` | `3` | Always engages/ramps local phone audio + screen takeover even if HA acked |
 | `LATE_WAKE_THRESHOLD_MINUTES` | `2` | If alarm fires > 2 min late, emit `missed` event + ring locally immediately |

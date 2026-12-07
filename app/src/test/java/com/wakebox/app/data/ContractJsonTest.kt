@@ -301,4 +301,58 @@ class ContractJsonTest {
         )
         assertEquals("timer", eventObj.getString("kind"))
     }
+
+    @Test
+    fun `decodeCommands supports single object, array, wrapper, and rich alarm and timer fields`() {
+        val single = ContractJson.decodeCommands(
+            """{"command_id":"c1","action":"skip_next","target_slug":"work","skip_next":true}"""
+        )
+        assertEquals(1, single.size)
+        assertEquals("skip_next", single[0].action)
+        assertEquals("work", single[0].targetSlug)
+        assertEquals(true, single[0].skipNext)
+
+        val batch = ContractJson.decodeCommands(
+            """
+            {
+              "commands": [
+                {
+                  "command_id": "c2",
+                  "action": "upsert_alarm",
+                  "target_slug": "work",
+                  "hour": 6,
+                  "minute": 15,
+                  "days": ["mon", "wed", 5],
+                  "snooze_minutes": 10,
+                  "escalation_minutes": 4,
+                  "ha_enabled": true,
+                  "audio_mode": "phone_local"
+                },
+                {
+                  "command_id": "c3",
+                  "action": "timer_start",
+                  "target_slug": "nap_time",
+                  "duration_s": 1800
+                }
+              ]
+            }
+            """.trimIndent()
+        )
+        assertEquals(2, batch.size)
+        assertEquals(
+            setOf(java.time.DayOfWeek.MONDAY, java.time.DayOfWeek.WEDNESDAY, java.time.DayOfWeek.FRIDAY),
+            batch[0].days
+        )
+        assertEquals(10, batch[0].snoozeMinutes)
+        assertEquals(4, batch[0].escalationMinutes)
+        assertEquals(true, batch[0].haEnabled)
+        assertEquals(AlarmAudioMode.PHONE_LOCAL, batch[0].audioMode)
+        assertEquals("timer_start", batch[1].action)
+        assertEquals(1800L, batch[1].durationSeconds)
+
+        val arr = ContractJson.decodeCommands(
+            """[{"action":"timer_pause","target_timer_id":"timer_1"},{"action":"timer_cancel","target_timer_id":"timer_1"}]"""
+        )
+        assertEquals(listOf("timer_pause", "timer_cancel"), arr.map { it.action })
+    }
 }

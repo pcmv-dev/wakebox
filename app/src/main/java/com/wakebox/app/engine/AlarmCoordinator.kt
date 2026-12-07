@@ -304,6 +304,9 @@ class AlarmCoordinator(
         exposedTimers: List<ExposedTimerSensor>,
         force: Boolean = false
     ): Pair<Boolean, Result<Unit>?> {
+        if (!settings.publishHaDiscovery) {
+            return false to null
+        }
         val hash = computeDiscoveryHash(settings, exposedAlarms, exposedTimers)
         val runtime = repository.runtimeState.value
         val currentSlugs = exposedAlarms.map { it.slug }.toSet()
@@ -339,63 +342,187 @@ class AlarmCoordinator(
         val cmds = haBridge.fetchPendingCommandsAndClear(curSettings).getOrNull().orEmpty()
         if (cmds.isEmpty()) return 0
 
-        val updated = repository.alarms.value.toMutableList()
-        var changed = false
+        val now = ZonedDateTime.now(clock)
+        val updatedAlarms = repository.alarms.value.toMutableList()
+        val updatedTimers = repository.timers.value.toMutableList()
+        var alarmsChanged = false
+        var timersChanged = false
+
         for (cmd in cmds) {
-            val idx = updated.indexOfFirst { alarm ->
+            val idx = updatedAlarms.indexOfFirst { alarm ->
                 (cmd.targetAlarmId != null && alarm.id == cmd.targetAlarmId) ||
                     (cmd.targetSlug != null && alarm.sensorSlug() == cmd.targetSlug) ||
                     (cmd.label != null && alarm.label.equals(cmd.label, ignoreCase = true))
             }
+            val timerIdx = updatedTimers.indexOfFirst { timer ->
+                (cmd.targetTimerId != null && timer.id == cmd.targetTimerId) ||
+                    (cmd.targetSlug != null && timer.sensorSlug() == cmd.targetSlug) ||
+                    (cmd.label != null && timer.label.equals(cmd.label, ignoreCase = true))
+            }
+
             when (cmd.action) {
                 "toggle_alarm" -> {
                     if (idx >= 0 && cmd.enabled != null) {
-                        val cur = updated[idx]
+                        val cur = updatedAlarms[idx]
                         if (cur.enabled != cmd.enabled) {
-                            updated[idx] = cur.copy(enabled = cmd.enabled)
-                            changed = true
+                            updatedAlarms[idx] = cur.copy(enabled = cmd.enabled)
+                            alarmsChanged = true
+                        }
+                    }
+                }
+
+                "skip_next" -> {
+                    if (idx >= 0) {
+                        val cur = updatedAlarms[idx]
+                        val wantSkip = cmd.skipNext ?: !NextTriggerCalculator.isNextSkipped(cur, now)
+                        val newSkipMillis = if (wantSkip && cur.enabled && cur.daysOfWeek.isNotEmpty()) {
+                            NextTriggerCalculator.nextTriggerFor(cur.copy(skippedTriggerEpochMillis = null), now)
+                                ?.toInstant()?.toEpochMilli()
+                        } else {
+                            null
+                        }
+                        if (cur.skippedTriggerEpochMillis != newSkipMillis) {
+                            updatedAlarms[idx] = cur.copy(skippedTriggerEpochMillis = newSkipMillis)
+                            alarmsChanged = true
                         }
                     }
                 }
 
                 "upsert_alarm" -> {
                     if (idx >= 0) {
-                        val cur = updated[idx]
-                        val next = cur.copy(
+                        val cur = updatedAlarms[idx]
+                        val nextHaEnabled = cmd.haEnabled ?: cur.haEnabled
+                        val nextAudioMode = cmd.audioMode ?: cur.audioMode
+                        val nextDays = cmd.days ?: cur.daysOfWeek
+                        val baseNext = cur.copy(
                             hour = cmd.hour?.coerceIn(0, 23) ?: cur.hour,
                             minute = cmd.minute?.coerceIn(0, 59) ?: cur.minute,
                             enabled = cmd.enabled ?: cur.enabled,
-                            label = cmd.label ?: cur.label
+                            label = cmd.label ?: cur.label,
+                            daysOfWeek = nextDays,
+                            haEnabled = nextHaEnabled,
+                            exposeHaSensor = nextHaEnabled,
+                            audioMode = nextAudioMode,
+                            snoozeMinutes = cmd.snoozeMinutes?.coerceIn(1, 60) ?: cur.snoozeMinutes,
+                            escalationMinutes = cmd.escalationMinutes?.coerceIn(1, 30) ?: cur.escalationMinutes
                         )
+                        val next = when (cmd.skipNext) {
+                            true -> {
+                                val nextTrigger = if (baseNext.enabled && baseNext.daysOfWeek.isNotEmpty()) {
+                                    NextTriggerCalculator.nextTriggerFor(baseNext.copy(skippedTriggerEpochMillis = null), now)
+                                        ?.toInstant()?.toEpochMilli()
+                                } else null
+                                baseNext.copy(skippedTriggerEpochMillis = nextTrigger)
+                            }
+                            false -> baseNext.copy(skippedTriggerEpochMillis = null)
+                            null -> baseNext
+                        }
                         if (next != cur) {
-                            updated[idx] = next
-                            changed = true
+                            updatedAlarms[idx] = next
+                            alarmsChanged = true
                         }
                     } else if (cmd.hour != null && cmd.minute != null) {
+                        val haEnabled = cmd.haEnabled ?: (cmd.targetSlug != null)
                         val newAlarm = Alarm(
-                            id = "alarm_${UUID.randomUUID().toString().take(8)}",
+                            id = cmd.targetAlarmId ?: "alarm_${UUID.randomUUID().toString().take(8)}",
                             hour = cmd.hour.coerceIn(0, 23),
                             minute = cmd.minute.coerceIn(0, 59),
                             label = cmd.label ?: "Alarm",
                             enabled = cmd.enabled ?: true,
-                            exposeHaSensor = cmd.targetSlug != null
+                            daysOfWeek = cmd.days ?: emptySet(),
+                            haEnabled = haEnabled,
+                            exposeHaSensor = haEnabled,
+                            audioMode = cmd.audioMode ?: if (haEnabled) AlarmAudioMode.HA_REMOTE_WITH_FALLBACK else AlarmAudioMode.PHONE_LOCAL,
+                            snoozeMinutes = cmd.snoozeMinutes?.coerceIn(1, 60) ?: 9,
+                            escalationMinutes = cmd.escalationMinutes?.coerceIn(1, 30) ?: 3
                         )
-                        updated.add(newAlarm)
-                        changed = true
+                        updatedAlarms.add(newAlarm)
+                        alarmsChanged = true
                     }
                 }
 
                 "delete_alarm" -> {
                     if (idx >= 0) {
-                        val removed = updated.removeAt(idx)
+                        val removed = updatedAlarms.removeAt(idx)
                         scheduler.cancelAlarm(removed.id)
-                        changed = true
+                        alarmsChanged = true
+                    }
+                }
+
+                "timer_start" -> {
+                    if (timerIdx >= 0) {
+                        val cur = updatedTimers[timerIdx]
+                        val dur = cmd.durationSeconds?.coerceIn(WakeTimer.MIN_DURATION_SECONDS, WakeTimer.MAX_DURATION_SECONDS)
+                            ?: if (cur.status == TimerStatus.PAUSED) (cur.pausedRemainingSeconds ?: cur.durationSeconds) else cur.durationSeconds
+                        val next = cur.copy(
+                            durationSeconds = cmd.durationSeconds?.coerceIn(WakeTimer.MIN_DURATION_SECONDS, WakeTimer.MAX_DURATION_SECONDS)
+                                ?: cur.durationSeconds,
+                            endsAt = now.plusSeconds(dur),
+                            pausedRemainingSeconds = null
+                        )
+                        if (next != cur) {
+                            updatedTimers[timerIdx] = next
+                            timersChanged = true
+                        }
+                    } else if (cmd.durationSeconds != null) {
+                        val dur = cmd.durationSeconds.coerceIn(WakeTimer.MIN_DURATION_SECONDS, WakeTimer.MAX_DURATION_SECONDS)
+                        val haEnabled = cmd.haEnabled ?: (cmd.targetSlug != null)
+                        val newTimer = WakeTimer(
+                            id = cmd.targetTimerId ?: "${WakeTimer.ID_PREFIX}${UUID.randomUUID().toString().take(8)}",
+                            label = cmd.label ?: "Timer",
+                            durationSeconds = dur,
+                            endsAt = now.plusSeconds(dur),
+                            haEnabled = haEnabled,
+                            exposeHaSensor = haEnabled,
+                            audioMode = cmd.audioMode ?: if (haEnabled) AlarmAudioMode.HA_REMOTE_WITH_FALLBACK else AlarmAudioMode.PHONE_LOCAL
+                        )
+                        updatedTimers.add(newTimer)
+                        timersChanged = true
+                    }
+                }
+
+                "timer_pause" -> {
+                    if (timerIdx >= 0) {
+                        val cur = updatedTimers[timerIdx]
+                        if (cur.status == TimerStatus.RUNNING) {
+                            updatedTimers[timerIdx] = cur.copy(
+                                endsAt = null,
+                                pausedRemainingSeconds = cur.remainingSeconds(now).coerceAtLeast(1L)
+                            )
+                            timersChanged = true
+                        }
+                    }
+                }
+
+                "timer_cancel" -> {
+                    if (timerIdx >= 0) {
+                        val cur = updatedTimers[timerIdx]
+                        if (cur.status != TimerStatus.IDLE) {
+                            scheduler.cancelTimer(cur.id)
+                            updatedTimers[timerIdx] = cur.copy(endsAt = null, pausedRemainingSeconds = null)
+                            timersChanged = true
+                        }
+                    }
+                }
+
+                "timer_delete" -> {
+                    if (timerIdx >= 0) {
+                        val removed = updatedTimers.removeAt(timerIdx)
+                        scheduler.cancelTimer(removed.id)
+                        timersChanged = true
                     }
                 }
             }
         }
-        if (changed) {
-            saveAlarms(updated)
+        if (alarmsChanged) {
+            repository.saveAlarms(updatedAlarms)
+        }
+        if (timersChanged) {
+            repository.saveTimers(updatedTimers)
+            timerNotifier.sync(updatedTimers)
+        }
+        if (alarmsChanged || timersChanged) {
+            syncAlarmsAndPublish()
         }
         return cmds.size
     }
