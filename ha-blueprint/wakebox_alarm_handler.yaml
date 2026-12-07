@@ -1,10 +1,11 @@
 blueprint:
-  name: WakeBox Alarm Handler
+  name: WakeBox Alarm & Timer Handler
   description: >
     Handles WakeBox Android MQTT alarm and timer lifecycle events (ring, snooze, dismiss).
     Supports both HA-speaker alarms/timers (with ACK/NACK handshake and automatic phone fallback)
     and phone-audio alarms/timers that trigger Home Assistant lights/scenes without waiting.
   domain: automation
+  source_url: https://github.com/pcmv-dev/wakebox/blob/main/ha-blueprint/wakebox_alarm_handler.yaml
   input:
     device_id:
       name: WakeBox Device ID
@@ -12,6 +13,35 @@ blueprint:
         Must match the Device ID shown in WakeBox Settings. Fresh installs auto-generate
         this from your phone's model (for example: sm_s938u1 or pixel_9).
       default: phone
+      selector:
+        text: {}
+    event_kind_filter:
+      name: Handle
+      description: Choose whether this automation handles both alarms and timers, only alarms, or only timers.
+      default: all
+      selector:
+        select:
+          options:
+            - label: All (Alarms & Timers)
+              value: all
+            - label: Alarms only
+              value: alarm
+            - label: Timers only
+              value: timer
+    label_filter:
+      name: Label Filter (Optional)
+      description: >
+        Optional comma-separated WakeBox alarm/timer labels to match (case-insensitive, e.g. "Work" or "Nap Time").
+        Leave empty to handle all labels.
+      default: ""
+      selector:
+        text: {}
+    exclude_labels:
+      name: Exclude Labels (Optional)
+      description: >
+        Optional comma-separated WakeBox alarm/timer labels to ignore (case-insensitive, e.g. "Work").
+        Useful when a separate automation handles that label.
+      default: ""
       selector:
         text: {}
     person_entity:
@@ -23,11 +53,19 @@ blueprint:
           domain: person
     alarm_toggle_entity:
       name: Master Alarm Enable Toggle (Optional)
-      description: Optional input_boolean that must be 'on' for HA-speaker playback.
+      description: Optional input_boolean that must be 'on' for HA-speaker alarm playback (ignored for timers).
       default: ""
       selector:
         entity:
           domain: input_boolean
+    playback_conditions:
+      name: Playback Conditions (Optional)
+      description: >
+        Optional extra conditions that must pass for HA speaker playback (otherwise sends immediate NACK
+        so the phone plays locally).
+      default: []
+      selector:
+        condition: {}
     media_player_entity:
       name: Remote Alarm Speaker
       description: Required speaker to play alarm audio on (and pause/stop on snooze/dismiss).
@@ -71,6 +109,9 @@ mode: restart
 
 variables:
   wb_device_id: !input device_id
+  wb_kind_filter: !input event_kind_filter
+  wb_label_filter: !input label_filter
+  wb_exclude_labels: !input exclude_labels
   wb_person: !input person_entity
   wb_toggle: !input alarm_toggle_entity
   wb_speaker: !input media_player_entity
@@ -90,6 +131,14 @@ conditions:
     value_template: "{{ trigger.topic == 'wakebox/' ~ wb_device_id ~ '/event' }}"
   - condition: template
     value_template: "{{ trigger.payload_json.event_type in ['ring', 'snooze', 'dismiss'] }}"
+  - condition: template
+    value_template: "{{ wb_kind_filter == 'all' or (trigger.payload_json.kind | default('alarm')) == wb_kind_filter }}"
+  - condition: template
+    value_template: >-
+      {% set lbl = trigger.payload_json.alarm_label | default('') | lower | trim %}
+      {% set inc = wb_label_filter.split(',') | map('trim') | map('lower') | reject('equalto', '') | list %}
+      {% set exc = wb_exclude_labels.split(',') | map('trim') | map('lower') | reject('equalto', '') | list %}
+      {{ (inc | length == 0 or lbl in inc) and (lbl not in exc) }}
 
 actions:
   - variables:
@@ -149,46 +198,55 @@ actions:
                           retain: false
                           payload: "{{ {'schema_version': 1, 'event_id': event_id, 'handled': false, 'reason': 'alarm_toggle_off', 'responder': 'wakebox_blueprint', 'timestamp': now().isoformat()} | tojson }}"
                 default:
-                  - choose: []
-                    default: !input ring_actions
-                  - if:
-                      - condition: template
-                        value_template: "{{ wb_target_speaker != '' and wb_media_id != '' }}"
+                  - if: !input playback_conditions
                     then:
-                      - action: media_player.play_media
-                        target:
-                          entity_id: "{{ wb_target_speaker }}"
-                        data:
-                          media_content_id: "{{ wb_media_id }}"
-                          media_content_type: "{{ wb_media_type }}"
-                      - wait_template: "{{ is_state(wb_target_speaker, 'playing') }}"
-                        timeout:
-                          seconds: "{{ wb_timeout | int(6) }}"
-                        continue_on_timeout: true
+                      - choose: []
+                        default: !input ring_actions
                       - if:
                           - condition: template
-                            value_template: "{{ wait.completed }}"
+                            value_template: "{{ wb_target_speaker != '' and wb_media_id != '' }}"
                         then:
-                          - action: mqtt.publish
+                          - action: media_player.play_media
+                            target:
+                              entity_id: "{{ wb_target_speaker }}"
                             data:
-                              topic: "{{ wb_ack_topic }}"
-                              qos: 1
-                              retain: false
-                              payload: "{{ {'schema_version': 1, 'event_id': event_id, 'handled': true, 'reason': 'speaker_playing', 'responder': 'wakebox_blueprint', 'timestamp': now().isoformat()} | tojson }}"
+                              media_content_id: "{{ wb_media_id }}"
+                              media_content_type: "{{ wb_media_type }}"
+                          - wait_template: "{{ is_state(wb_target_speaker, 'playing') }}"
+                            timeout:
+                              seconds: "{{ wb_timeout | int(6) }}"
+                            continue_on_timeout: true
+                          - if:
+                              - condition: template
+                                value_template: "{{ wait.completed }}"
+                            then:
+                              - action: mqtt.publish
+                                data:
+                                  topic: "{{ wb_ack_topic }}"
+                                  qos: 1
+                                  retain: false
+                                  payload: "{{ {'schema_version': 1, 'event_id': event_id, 'handled': true, 'reason': 'speaker_playing', 'responder': 'wakebox_blueprint', 'timestamp': now().isoformat()} | tojson }}"
+                            else:
+                              - action: mqtt.publish
+                                data:
+                                  topic: "{{ wb_ack_topic }}"
+                                  qos: 1
+                                  retain: false
+                                  payload: "{{ {'schema_version': 1, 'event_id': event_id, 'handled': false, 'reason': 'speaker_failed', 'responder': 'wakebox_blueprint', 'timestamp': now().isoformat()} | tojson }}"
                         else:
                           - action: mqtt.publish
                             data:
                               topic: "{{ wb_ack_topic }}"
                               qos: 1
                               retain: false
-                              payload: "{{ {'schema_version': 1, 'event_id': event_id, 'handled': false, 'reason': 'speaker_failed', 'responder': 'wakebox_blueprint', 'timestamp': now().isoformat()} | tojson }}"
+                              payload: "{{ {'schema_version': 1, 'event_id': event_id, 'handled': false, 'reason': 'no_speaker_configured', 'responder': 'wakebox_blueprint', 'timestamp': now().isoformat()} | tojson }}"
                     else:
                       - action: mqtt.publish
                         data:
                           topic: "{{ wb_ack_topic }}"
                           qos: 1
                           retain: false
-                          payload: "{{ {'schema_version': 1, 'event_id': event_id, 'handled': false, 'reason': 'no_speaker_configured', 'responder': 'wakebox_blueprint', 'timestamp': now().isoformat()} | tojson }}"
+                          payload: "{{ {'schema_version': 1, 'event_id': event_id, 'handled': false, 'reason': 'conditions_not_met', 'responder': 'wakebox_blueprint', 'timestamp': now().isoformat()} | tojson }}"
       - conditions:
           - condition: template
             value_template: "{{ event_type == 'snooze' }}"
