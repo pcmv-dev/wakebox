@@ -21,15 +21,6 @@ blueprint:
       selector:
         entity:
           domain: person
-    workday_entity:
-      name: Workday / Schedule Entity (Optional)
-      description: Optional binary_sensor or calendar that must be 'on' for HA-speaker playback.
-      default: ""
-      selector:
-        entity:
-          domain:
-            - binary_sensor
-            - calendar
     alarm_toggle_entity:
       name: Master Alarm Enable Toggle (Optional)
       description: Optional input_boolean that must be 'on' for HA-speaker playback.
@@ -81,7 +72,6 @@ mode: restart
 variables:
   wb_device_id: !input device_id
   wb_person: !input person_entity
-  wb_workday: !input workday_entity
   wb_toggle: !input alarm_toggle_entity
   wb_speaker: !input media_player_entity
   wb_media: !input alarm_media
@@ -158,16 +148,6 @@ actions:
                           qos: 1
                           retain: false
                           payload: "{{ {'schema_version': 1, 'event_id': event_id, 'handled': false, 'reason': 'alarm_toggle_off', 'responder': 'wakebox_blueprint', 'timestamp': now().isoformat()} | tojson }}"
-                  - conditions:
-                      - condition: template
-                        value_template: "{{ event_kind == 'alarm' and wb_workday != '' and not is_state(wb_workday, 'on') }}"
-                    sequence:
-                      - action: mqtt.publish
-                        data:
-                          topic: "{{ wb_ack_topic }}"
-                          qos: 1
-                          retain: false
-                          payload: "{{ {'schema_version': 1, 'event_id': event_id, 'handled': false, 'reason': 'not_workday', 'responder': 'wakebox_blueprint', 'timestamp': now().isoformat()} | tojson }}"
                 default:
                   - choose: []
                     default: !input ring_actions
