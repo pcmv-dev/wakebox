@@ -19,6 +19,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -29,6 +30,7 @@ import com.wakebox.app.contract.AlarmUiItem
 import com.wakebox.app.contract.MainUiState
 import com.wakebox.app.model.Alarm
 import com.wakebox.app.ui.components.PageTitle
+import com.wakebox.app.ui.components.TonalButton
 import com.wakebox.app.ui.components.WbCard
 import com.wakebox.app.ui.components.WbChip
 import com.wakebox.app.ui.components.WbSwitch
@@ -41,6 +43,8 @@ import com.wakebox.app.ui.theme.Wb
 fun AlarmsScreen(
     state: MainUiState,
     onToggle: (String, Boolean) -> Unit,
+    onToggleSkipNext: (String) -> Unit,
+    onDismissSnooze: () -> Unit,
     onEdit: (Alarm) -> Unit,
     onNew: () -> Unit
 ) {
@@ -65,12 +69,21 @@ fun AlarmsScreen(
             if (state.snoozeUntilText != null) {
                 item {
                     WbCard(container = Wb.AccentContainer) {
-                        Text("Snoozed until ${state.snoozeUntilText}", color = Wb.Accent, fontSize = 15.sp)
-                        Text(
-                            "${state.snoozeCount} ${if (state.snoozeCount == 1) "snooze" else "snoozes"} this morning",
-                            color = Wb.TextSecondary,
-                            fontSize = 12.sp
-                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Snoozed until ${state.snoozeUntilText}", color = Wb.Accent, fontSize = 15.sp)
+                                Text(
+                                    "${state.snoozeCount} ${if (state.snoozeCount == 1) "snooze" else "snoozes"} this cycle",
+                                    color = Wb.TextSecondary,
+                                    fontSize = 12.sp
+                                )
+                            }
+                            TonalButton("Dismiss", onClick = onDismissSnooze)
+                        }
                     }
                 }
             }
@@ -93,6 +106,7 @@ fun AlarmsScreen(
                         item = item,
                         use24Hour = state.settings.use24HourFormat,
                         onToggle = { onToggle(item.alarm.id, it) },
+                        onToggleSkipNext = { onToggleSkipNext(item.alarm.id) },
                         onClick = { onEdit(item.alarm) }
                     )
                 }
@@ -119,6 +133,7 @@ private fun AlarmCard(
     item: AlarmUiItem,
     use24Hour: Boolean,
     onToggle: (Boolean) -> Unit,
+    onToggleSkipNext: () -> Unit,
     onClick: () -> Unit
 ) {
     val alarm = item.alarm
@@ -152,14 +167,32 @@ private fun AlarmCard(
         ) {
             WbChip(alarm.audioMode.shortLabel())
             if (alarm.haEnabled) WbChip("HA sensor", accent = true)
+            if (item.isNextSkipped) WbChip("Next skipped", accent = true)
         }
-        item.nextTriggerText?.let {
-            Text(
-                text = "Next: $it",
-                color = Wb.TextSecondary,
-                fontSize = 12.sp,
-                modifier = Modifier.padding(top = 8.dp)
-            )
+        val showSkipButton = alarm.enabled && alarm.daysOfWeek.isNotEmpty()
+        if (item.nextTriggerText != null || showSkipButton) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 6.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = item.nextTriggerText?.let { "Next: $it" } ?: "",
+                    color = Wb.TextSecondary,
+                    fontSize = 12.sp
+                )
+                if (showSkipButton) {
+                    TextButton(onClick = onToggleSkipNext) {
+                        Text(
+                            text = if (item.isNextSkipped) "Undo skip" else "Skip next",
+                            color = Wb.Accent,
+                            fontSize = 12.sp
+                        )
+                    }
+                }
+            }
         }
     }
 }

@@ -173,4 +173,28 @@ class NextTriggerCalculatorTest {
             )
         )
     }
+
+    @Test
+    fun `skip next advances repeating alarm to following occurrence`() {
+        // 2026-12-03 is Thursday; Mon-Fri alarm normally fires Friday 2026-12-04 05:30.
+        val now = ZonedDateTime.of(2026, 12, 3, 20, 0, 0, 0, zone)
+        val friday = ZonedDateTime.of(2026, 12, 4, 5, 30, 0, 0, zone)
+        val monday = ZonedDateTime.of(2026, 12, 7, 5, 30, 0, 0, zone)
+        val workDays = setOf(
+            DayOfWeek.MONDAY,
+            DayOfWeek.TUESDAY,
+            DayOfWeek.WEDNESDAY,
+            DayOfWeek.THURSDAY,
+            DayOfWeek.FRIDAY
+        )
+        val alarm = Alarm(
+            id = "work",
+            hour = 5,
+            minute = 30,
+            daysOfWeek = workDays,
+            skippedTriggerEpochMillis = friday.toInstant().toEpochMilli()
+        )
+        assertTrue(NextTriggerCalculator.isNextSkipped(alarm, now))
+        assertEquals(monday, NextTriggerCalculator.nextTriggerFor(alarm, now))
+    }
 }

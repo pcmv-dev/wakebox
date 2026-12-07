@@ -162,6 +162,7 @@ fun HealthScreen(state: MainUiState, actions: WakeBoxActions) {
                 TonalButton("Sync now", onClick = actions::syncNow)
                 TonalButton("Send heartbeat", onClick = actions::sendHeartbeatNow)
                 TonalButton("Publish discovery", onClick = actions::publishDiscovery)
+                TonalButton("Test ring", onClick = actions::testRing)
             }
         }
 

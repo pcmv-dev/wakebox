@@ -2,6 +2,9 @@ package com.wakebox.app.ui.settings
 
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -10,16 +13,24 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.Phone
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Warning
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
@@ -33,14 +44,24 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.wakebox.app.BuildConfig
+import com.wakebox.app.R
 import com.wakebox.app.contract.MainUiState
 import com.wakebox.app.contract.WakeBoxActions
 import com.wakebox.app.model.HardwareButtonAction
@@ -69,7 +90,7 @@ fun SettingsScreen(state: MainUiState, actions: WakeBoxActions) {
     BackHandler(enabled = page != null) { page = null }
 
     when (page) {
-        null -> SettingsHome(state) { page = it }
+        null -> SettingsHome(state, actions) { page = it }
         SettingsPage.CONNECTION -> ConnectionPage(state, actions) { page = null }
         SettingsPage.DEVICE -> DevicePage(state, actions) { page = null }
         SettingsPage.CLOCK -> ClockPage(state, actions) { page = null }
@@ -93,11 +114,11 @@ private fun PageColumn(content: @Composable () -> Unit) {
 // ---------- Home ----------
 
 @Composable
-private fun SettingsHome(state: MainUiState, open: (SettingsPage) -> Unit) {
+private fun SettingsHome(state: MainUiState, actions: WakeBoxActions, open: (SettingsPage) -> Unit) {
     val s = state.settings
     val connection = if (s.brokerHost.isBlank()) "Offline mode" else "${s.brokerHost}:${s.brokerPort}"
     val tiles = listOf(
-        Tile(SettingsPage.CONNECTION, Icons.Default.Send, "Connection", connection),
+        Tile(SettingsPage.CONNECTION, Icons.AutoMirrored.Filled.Send, "Connection", connection),
         Tile(SettingsPage.DEVICE, Icons.Default.Phone, "Device", "${s.deviceName} · ${s.normalizedEntityPrefix()}"),
         Tile(SettingsPage.CLOCK, Icons.Default.DateRange, "Clock", "${if (s.use24HourFormat) "24-hour" else "12-hour"} · seconds ${if (s.showSeconds) "on" else "off"}"),
         Tile(SettingsPage.SOUND, Icons.Default.Notifications, "Sound", "Volume ${s.alarmVolumePct}%"),
@@ -125,6 +146,164 @@ private fun SettingsHome(state: MainUiState, open: (SettingsPage) -> Unit) {
                 if (row.size == 1) Spacer(Modifier.weight(1f))
             }
         }
+
+        BackupSection(actions)
+        AboutSection()
+    }
+}
+
+@Composable
+private fun BackupSection(actions: WakeBoxActions) {
+    val context = LocalContext.current
+    var backupStatus by remember { mutableStateOf<String?>(null) }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                out.write(actions.exportBackupJson().toByteArray(Charsets.UTF_8))
+            } ?: error("Unable to open destination file")
+        }.onSuccess {
+            backupStatus = "Backup exported"
+        }.onFailure {
+            backupStatus = "Export failed: ${it.message ?: "unknown"}"
+        }
+    }
+
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            context.contentResolver.openInputStream(uri)?.use { input ->
+                input.bufferedReader(Charsets.UTF_8).readText()
+            } ?: error("Unable to read backup file")
+        }.onSuccess { raw ->
+            actions.importBackupJson(raw) { msg -> backupStatus = msg }
+        }.onFailure {
+            backupStatus = "Import failed: ${it.message ?: "unknown"}"
+        }
+    }
+
+    SectionLabel("Backup & Restore", modifier = Modifier.padding(top = 12.dp, bottom = 2.dp))
+    WbCard {
+        Text(
+            "Save your MQTT settings, alarms, and timers to a JSON file, or restore them on a new phone.",
+            color = Wb.TextSecondary,
+            fontSize = 12.sp
+        )
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(top = 10.dp)
+        ) {
+            TonalButton("Export JSON", onClick = { exportLauncher.launch("wakebox-backup.json") })
+            TonalButton("Import JSON", onClick = { importLauncher.launch(arrayOf("application/json", "text/*")) })
+        }
+        backupStatus?.let { status ->
+            Text(
+                text = status,
+                color = if (status.startsWith("Export failed") || status.startsWith("Import failed")) Wb.Bad else Wb.Ok,
+                fontSize = 12.sp,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun AboutSection() {
+    val uriHandler = LocalUriHandler.current
+    val openUrl: (String) -> Unit = { url -> runCatching { uriHandler.openUri(url) } }
+
+    SectionLabel("About", modifier = Modifier.padding(top = 12.dp, bottom = 2.dp))
+    WbCard {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text("WakeBox", color = Wb.Text, fontSize = 17.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    "Home Assistant MQTT alarm & timer",
+                    color = Wb.TextSecondary,
+                    fontSize = 12.sp,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+            Text(
+                "v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})",
+                color = Wb.Accent,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium
+            )
+        }
+
+        HorizontalDivider(
+            color = Wb.OutlineSoft,
+            modifier = Modifier.padding(vertical = 12.dp)
+        )
+
+        AboutLinkRow(
+            painter = painterResource(R.drawable.ic_github),
+            title = "GitHub",
+            subtitle = "pcmv-dev/wakebox",
+            onClick = { openUrl("https://github.com/pcmv-dev/wakebox") }
+        )
+        AboutLinkRow(
+            painter = rememberVectorPainter(Icons.Default.Build),
+            title = "Home Assistant Blueprint",
+            subtitle = "Import the WakeBox alarm & timer handler",
+            onClick = { openUrl("https://github.com/pcmv-dev/wakebox/blob/main/ha-blueprint/wakebox_alarm_handler.yaml") }
+        )
+        AboutLinkRow(
+            painter = rememberVectorPainter(Icons.Default.Info),
+            title = "Releases & Changelog",
+            subtitle = "Latest builds & Obtainium updates",
+            onClick = { openUrl("https://github.com/pcmv-dev/wakebox/releases") }
+        )
+        AboutLinkRow(
+            painter = rememberVectorPainter(Icons.Default.Warning),
+            title = "Report an Issue",
+            subtitle = "Bug reports & feature requests",
+            onClick = { openUrl("https://github.com/pcmv-dev/wakebox/issues") }
+        )
+    }
+}
+
+@Composable
+private fun AboutLinkRow(
+    painter: Painter,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = 9.dp, horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            painter = painter,
+            contentDescription = null,
+            tint = Wb.Text,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, color = Wb.Text, fontSize = 14.sp)
+            Text(subtitle, color = Wb.TextSecondary, fontSize = 12.sp)
+        }
+        Icon(
+            imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+            contentDescription = null,
+            tint = Wb.TextSecondary
+        )
     }
 }
 

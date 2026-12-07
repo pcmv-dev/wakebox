@@ -32,16 +32,26 @@ object NextTriggerCalculator {
             }
         }
 
-        for (offset in 0L..7L) {
+        val skipMillis = alarm.skippedTriggerEpochMillis
+        for (offset in 0L..14L) {
             val date: LocalDate = today.plusDays(offset)
             if (date.dayOfWeek in alarm.daysOfWeek) {
                 val candidate = ZonedDateTime.of(date, alarmTime, now.zone)
                 if (candidate.isAfter(now)) {
+                    if (skipMillis != null && candidate.toInstant().toEpochMilli() == skipMillis) {
+                        continue
+                    }
                     return candidate
                 }
             }
         }
         return null
+    }
+
+    fun isNextSkipped(alarm: Alarm, now: ZonedDateTime): Boolean {
+        if (!alarm.enabled || alarm.daysOfWeek.isEmpty()) return false
+        val skipMillis = alarm.skippedTriggerEpochMillis ?: return false
+        return skipMillis > now.toInstant().toEpochMilli()
     }
 
     fun resolveExposedAlarmSensors(alarms: List<Alarm>, now: ZonedDateTime): List<ExposedAlarmSensor> {

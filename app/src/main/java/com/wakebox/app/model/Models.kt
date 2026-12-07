@@ -31,7 +31,8 @@ data class Alarm(
     val ringtoneUri: String? = null,
     val ringtoneTitle: String = "Default Alarm",
     val snoozeMinutes: Int = 9,
-    val escalationMinutes: Int = 3
+    val escalationMinutes: Int = 3,
+    val skippedTriggerEpochMillis: Long? = null
 ) {
     fun sensorSlug(): String? = sensorSlugFor(label)
 

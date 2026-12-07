@@ -257,7 +257,7 @@ Publishing an atomic payload to `homeassistant/device/wakebox_joel_phone/config`
   "o": {
     "name": "WakeBox",
     "sw": "0.1.0",
-    "url": "https://github.com/wakebox-app/wakebox"
+    "url": "https://github.com/pcmv-dev/wakebox"
   },
   "cmps": {
     "next_alarm": {
@@ -393,7 +393,7 @@ Publishing an atomic payload to `homeassistant/device/wakebox_joel_phone/config`
   "origin": {
     "name": "WakeBox",
     "sw": "0.1.0",
-    "url": "https://github.com/wakebox-app/wakebox"
+    "url": "https://github.com/pcmv-dev/wakebox"
   }
 }
 ```
@@ -421,7 +421,7 @@ Publishing an atomic payload to `homeassistant/device/wakebox_joel_phone/config`
   "origin": {
     "name": "WakeBox",
     "sw": "0.1.0",
-    "url": "https://github.com/wakebox-app/wakebox"
+    "url": "https://github.com/pcmv-dev/wakebox"
   }
 }
 ```

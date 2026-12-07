@@ -55,6 +55,11 @@
             android:exported="false" />
 
         <receiver
+            android:name=".service.TimerActionReceiver"
+            android:directBootAware="true"
+            android:exported="false" />
+
+        <receiver
             android:name=".service.SystemRescheduleReceiver"
             android:directBootAware="true"
             android:exported="true">

@@ -25,10 +25,15 @@ import com.wakebox.app.contract.RingingUiState
 import com.wakebox.app.model.ActiveRingingSession
 import com.wakebox.app.model.AlarmAudioMode
 import com.wakebox.app.model.AudioSource
+import com.wakebox.app.model.RingKind
 import com.wakebox.app.model.RingState
+import com.wakebox.app.ui.components.WbChip
+import com.wakebox.app.ui.formatCountdown
 import com.wakebox.app.ui.theme.Wb
 import kotlinx.coroutines.delay
+import java.time.Duration
 import java.time.LocalTime
+import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
@@ -91,12 +96,25 @@ fun RingingScreen(
                 Text(text = extras, color = Wb.TextSecondary, fontSize = 22.sp)
             }
             Spacer(Modifier.height(56.dp))
+            if (session?.kind == RingKind.TIMER) {
+                WbChip("TIMER", accent = true)
+                Spacer(Modifier.height(10.dp))
+            }
             Text(
                 text = session?.label() ?: "WakeBox",
                 color = Wb.Text,
                 fontSize = 30.sp,
                 textAlign = TextAlign.Center
             )
+            if (session?.kind == RingKind.TIMER) {
+                val elapsedSec = Duration.between(session.firedAt, ZonedDateTime.now()).seconds.coerceAtLeast(0L)
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = "+${formatCountdown(elapsedSec)}",
+                    color = Wb.Accent,
+                    fontSize = 18.sp
+                )
+            }
             statusLine(session)?.let {
                 Spacer(Modifier.height(6.dp))
                 Text(it, color = Wb.TextSecondary, fontSize = 14.sp)

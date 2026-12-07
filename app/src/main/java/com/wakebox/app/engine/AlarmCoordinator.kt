@@ -3,8 +3,11 @@ package com.wakebox.app.engine
 import com.wakebox.app.BuildConfig
 import com.wakebox.app.bridge.HaBridge
 import com.wakebox.app.bridge.HandshakeResult
+import com.wakebox.app.data.BackupJson
 import com.wakebox.app.data.ContractJson
 import com.wakebox.app.data.WakeBoxRepository
+import com.wakebox.app.service.NoopTimerNotifier
+import com.wakebox.app.service.TimerNotifier
 import com.wakebox.app.model.ActiveRingingSession
 import com.wakebox.app.model.Alarm
 import com.wakebox.app.model.AlarmAudioMode
@@ -46,7 +49,8 @@ class AlarmCoordinator(
     private val healthChecker: PermissionHealthChecker,
     private val scope: CoroutineScope,
     private val clock: Clock = Clock.systemDefaultZone(),
-    private val mediaServer: RingtoneMediaServer = NoopRingtoneMediaServer
+    private val mediaServer: RingtoneMediaServer = NoopRingtoneMediaServer,
+    private val timerNotifier: TimerNotifier = NoopTimerNotifier
 ) {
     private val stateMutex = Mutex()
     private var handshakeJob: Job? = null
@@ -135,6 +139,63 @@ class AlarmCoordinator(
         updateTimer(timerId) { it.copy(endsAt = null, pausedRemainingSeconds = null) }
     }
 
+    /** Adds [extraSeconds] to a running or paused timer (starts an idle timer with base+extra). */
+    suspend fun addTimerTime(timerId: String, extraSeconds: Long) {
+        val now = ZonedDateTime.now(clock)
+        updateTimer(timerId) { t ->
+            when (t.status) {
+                TimerStatus.RUNNING -> {
+                    val base = t.endsAt?.takeIf { it.isAfter(now) } ?: now
+                    t.copy(endsAt = base.plusSeconds(extraSeconds), pausedRemainingSeconds = null)
+                }
+                TimerStatus.PAUSED -> {
+                    val cur = t.pausedRemainingSeconds ?: t.durationSeconds
+                    t.copy(pausedRemainingSeconds = (cur + extraSeconds).coerceAtLeast(1L))
+                }
+                TimerStatus.IDLE -> {
+                    t.copy(endsAt = now.plusSeconds(t.durationSeconds + extraSeconds), pausedRemainingSeconds = null)
+                }
+            }
+        }
+    }
+
+    /** Toggles skipping the next scheduled occurrence of a repeating alarm. */
+    suspend fun toggleSkipNext(alarmId: String) {
+        val now = ZonedDateTime.now(clock)
+        val current = repository.alarms.value
+        val target = current.firstOrNull { it.id == alarmId } ?: return
+        if (!target.enabled || target.daysOfWeek.isEmpty()) return
+        val currentlySkipped = NextTriggerCalculator.isNextSkipped(target, now)
+        val updatedAlarm = if (currentlySkipped) {
+            target.copy(skippedTriggerEpochMillis = null)
+        } else {
+            val next = NextTriggerCalculator.nextTriggerFor(target.copy(skippedTriggerEpochMillis = null), now)
+                ?: return
+            target.copy(skippedTriggerEpochMillis = next.toInstant().toEpochMilli())
+        }
+        saveAlarms(current.map { if (it.id == alarmId) updatedAlarm else it })
+    }
+
+    fun exportBackupJson(): String =
+        BackupJson.encodeBackup(
+            settings = repository.settings.value,
+            alarms = repository.alarms.value,
+            timers = repository.timers.value
+        )
+
+    suspend fun importBackupJson(rawJson: String): Result<String> {
+        val decoded = BackupJson.decodeBackup(rawJson, repository.settings.value.normalizedDeviceId())
+        val backup = decoded.getOrElse { return Result.failure(it) }
+        repository.alarms.value.forEach { scheduler.cancelAlarm(it.id) }
+        repository.timers.value.forEach { scheduler.cancelTimer(it.id) }
+        repository.updateSettings(backup.settings)
+        repository.saveAlarms(backup.alarms)
+        repository.saveTimers(backup.timers)
+        timerNotifier.sync(backup.timers)
+        syncAlarmsAndPublish()
+        return Result.success("Restored ${backup.alarms.size} alarms, ${backup.timers.size} timers, and settings")
+    }
+
     private suspend fun updateTimer(timerId: String, transform: (WakeTimer) -> WakeTimer) {
         val current = repository.timers.value
         if (current.none { it.id == timerId }) return
@@ -143,6 +204,7 @@ class AlarmCoordinator(
 
     private suspend fun saveTimers(timers: List<WakeTimer>) {
         repository.saveTimers(timers)
+        timerNotifier.sync(timers)
         syncAlarmsAndPublish()
     }
 
@@ -412,39 +474,54 @@ class AlarmCoordinator(
         if (storedTimer != null && !isSnooze && storedTimer.status != TimerStatus.IDLE) {
             // The countdown is done: reset to idle so its HA sensor flips to unknown and the
             // card shows the full duration again, ready for the next nap.
-            repository.saveTimers(
-                repository.timers.value.map {
-                    if (it.id == storedTimer.id) it.copy(endsAt = null, pausedRemainingSeconds = null) else it
-                }
-            )
+            val resetTimers = repository.timers.value.map {
+                if (it.id == storedTimer.id) it.copy(endsAt = null, pausedRemainingSeconds = null) else it
+            }
+            repository.saveTimers(resetTimers)
+            timerNotifier.sync(resetTimers)
         }
         // Timers ring through the exact same pipeline as alarms, so project them onto an Alarm.
-        val storedAlarm = storedTimer?.let { t ->
+        val storedAlarm = if (alarmId == TEST_RING_ID) {
+            val useHa = curSettings.brokerHost.isNotBlank()
             Alarm(
-                id = t.id,
+                id = TEST_RING_ID,
                 hour = now.hour,
                 minute = now.minute,
-                label = t.label,
+                label = "Test Ring",
                 enabled = true,
-                haEnabled = t.haEnabled,
-                audioMode = t.audioMode,
-                ringtoneUri = t.ringtoneUri,
-                ringtoneTitle = t.ringtoneTitle,
-                snoozeMinutes = t.snoozeMinutes,
-                escalationMinutes = t.escalationMinutes
+                haEnabled = useHa,
+                audioMode = if (useHa) AlarmAudioMode.HA_REMOTE_WITH_FALLBACK else AlarmAudioMode.PHONE_LOCAL,
+                snoozeMinutes = 1,
+                escalationMinutes = 1
             )
-        } ?: repository.alarms.value.firstOrNull { it.id == alarmId }
-            ?: Alarm(
-                id = alarmId,
-                hour = now.hour,
-                minute = now.minute,
-                label = if (kind == RingKind.TIMER) "Timer" else "Alarm",
-                enabled = true,
-                haEnabled = false,
-                audioMode = AlarmAudioMode.PHONE_LOCAL,
-                snoozeMinutes = curSettings.defaultSnoozeMinutes,
-                escalationMinutes = curSettings.defaultEscalationMinutes
-            )
+        } else {
+            storedTimer?.let { t ->
+                Alarm(
+                    id = t.id,
+                    hour = now.hour,
+                    minute = now.minute,
+                    label = t.label,
+                    enabled = true,
+                    haEnabled = t.haEnabled,
+                    audioMode = t.audioMode,
+                    ringtoneUri = t.ringtoneUri,
+                    ringtoneTitle = t.ringtoneTitle,
+                    snoozeMinutes = t.snoozeMinutes,
+                    escalationMinutes = t.escalationMinutes
+                )
+            } ?: repository.alarms.value.firstOrNull { it.id == alarmId }
+                ?: Alarm(
+                    id = alarmId,
+                    hour = now.hour,
+                    minute = now.minute,
+                    label = if (kind == RingKind.TIMER) "Timer" else "Alarm",
+                    enabled = true,
+                    haEnabled = false,
+                    audioMode = AlarmAudioMode.PHONE_LOCAL,
+                    snoozeMinutes = curSettings.defaultSnoozeMinutes,
+                    escalationMinutes = curSettings.defaultEscalationMinutes
+                )
+        }
 
         val scheduledAt = if (scheduledAtMillis > 0L) {
             Instant.ofEpochMilli(scheduledAtMillis).atZone(clock.zone)
@@ -867,5 +944,6 @@ class AlarmCoordinator(
 
     companion object {
         const val LATE_WAKE_THRESHOLD_SECONDS = 120L
+        const val TEST_RING_ID = "alarm_test_ring"
     }
 }

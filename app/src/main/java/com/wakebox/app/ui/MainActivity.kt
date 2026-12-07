@@ -146,6 +146,8 @@ private fun WakeBoxApp(state: MainUiState, actions: WakeBoxActions) {
                 Tab.ALARMS -> AlarmsScreen(
                     state = state,
                     onToggle = actions::toggleAlarm,
+                    onToggleSkipNext = actions::toggleSkipNext,
+                    onDismissSnooze = actions::dismissActiveAlarm,
                     onEdit = { editing = it },
                     onNew = { editing = newAlarm(state) }
                 )

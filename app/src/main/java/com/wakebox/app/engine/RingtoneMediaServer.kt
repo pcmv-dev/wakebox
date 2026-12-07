@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.res.AssetFileDescriptor
 import android.net.Uri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -64,7 +65,15 @@ class AndroidRingtoneMediaServer(private val context: Context) : RingtoneMediaSe
         acceptJob = scope.launch {
             while (isActive && !socket.isClosed) {
                 val client = runCatching { socket.accept() }.getOrNull() ?: break
-                launch { handleClient(client) }
+                launch {
+                    try {
+                        handleClient(client)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        // Client (e.g. smart speaker) disconnected, reset, or timed out mid-stream.
+                    }
+                }
             }
         }
         return "http://$lanIp:${socket.localPort}$path"

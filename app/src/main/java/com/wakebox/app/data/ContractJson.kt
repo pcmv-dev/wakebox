@@ -391,7 +391,7 @@ object ContractJson {
     private fun buildOriginJson(appVersion: String): JSONObject = JSONObject().apply {
         put("name", "WakeBox")
         put("sw", appVersion)
-        put("url", "https://github.com/wakebox-app/wakebox")
+        put("url", "https://github.com/pcmv-dev/wakebox")
     }
 
     fun discoveryFingerprint(discoveryJson: String): String {

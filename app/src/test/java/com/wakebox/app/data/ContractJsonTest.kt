@@ -93,6 +93,7 @@ class ContractJsonTest {
         assertTrue(exposedPayload.getString("value_template").contains(".get('work')"))
         assertTrue(exposedPayload.getString("json_attributes_template").contains("audio_mode"))
         assertEquals("wakebox_pixel_9", exposedPayload.getJSONObject("device").getJSONArray("identifiers").getString(0))
+        assertEquals("https://github.com/pcmv-dev/wakebox", json.getJSONObject("o").getString("url"))
 
         val audioOptions = cmps.getJSONObject("audio_source").getJSONArray("options")
         assertEquals(listOf("none", "ha_remote", "phone_local", "both"), List(audioOptions.length()) { audioOptions.getString(it) })

@@ -179,10 +179,12 @@ private fun TimerCard(
                 TimerStatus.IDLE -> PrimaryButton("Start", onClick = { actions.startTimer(timer.id) })
                 TimerStatus.RUNNING -> {
                     TonalButton("Pause", onClick = { actions.pauseTimer(timer.id) })
+                    TonalButton("+5m", onClick = { actions.addTimerMinutes(timer.id, 5) })
                     TonalButton("Cancel", onClick = { actions.cancelTimer(timer.id) })
                 }
                 TimerStatus.PAUSED -> {
                     PrimaryButton("Resume", onClick = { actions.resumeTimer(timer.id) })
+                    TonalButton("+5m", onClick = { actions.addTimerMinutes(timer.id, 5) })
                     TonalButton("Cancel", onClick = { actions.cancelTimer(timer.id) })
                 }
             }

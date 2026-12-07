@@ -11,6 +11,7 @@ import com.wakebox.app.engine.AndroidAlarmAudioController
 import com.wakebox.app.engine.AndroidAlarmScheduler
 import com.wakebox.app.engine.AndroidPermissionHealthChecker
 import com.wakebox.app.engine.AndroidRingtoneMediaServer
+import com.wakebox.app.service.AndroidTimerNotifier
 import com.wakebox.app.service.HeartbeatWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -49,6 +50,7 @@ class WakeBoxApplication : Application() {
         healthChecker = AndroidPermissionHealthChecker(this)
         haBridge = MqttHaBridge()
         mediaServer = AndroidRingtoneMediaServer(this)
+        val timerNotifier = AndroidTimerNotifier(this)
         coordinator = AlarmCoordinator(
             repository = store,
             scheduler = scheduler,
@@ -56,8 +58,10 @@ class WakeBoxApplication : Application() {
             haBridge = haBridge,
             healthChecker = healthChecker,
             scope = appScope,
-            mediaServer = mediaServer
+            mediaServer = mediaServer,
+            timerNotifier = timerNotifier
         )
+        timerNotifier.sync(store.timers.value)
 
         // WorkManager uses Credential Encrypted Storage; only schedule once user is unlocked.
         val userManager = getSystemService(Context.USER_SERVICE) as UserManager

@@ -74,9 +74,13 @@ class AlarmForegroundService : Service() {
                     AlarmReceiver.EXTRA_SCHEDULED_AT_MILLIS,
                     System.currentTimeMillis()
                 )
-                val label = app.coordinator.alarms.value.firstOrNull { it.id == alarmId }?.label
-                    ?: app.coordinator.timers.value.firstOrNull { it.id == alarmId }?.label
-                    ?: "Alarm"
+                val label = if (alarmId == com.wakebox.app.engine.AlarmCoordinator.TEST_RING_ID) {
+                    "Test Ring"
+                } else {
+                    app.coordinator.alarms.value.firstOrNull { it.id == alarmId }?.label
+                        ?: app.coordinator.timers.value.firstOrNull { it.id == alarmId }?.label
+                        ?: "Alarm"
+                }
                 val km = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
                 val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
                 val lockedOrScreenOff = km.isKeyguardLocked || !pm.isInteractive

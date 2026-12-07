@@ -17,7 +17,8 @@ data class TimerUiItem(
 data class AlarmUiItem(
     val alarm: Alarm,
     val nextTriggerText: String?,
-    val haSensorEntityId: String? = null
+    val haSensorEntityId: String? = null,
+    val isNextSkipped: Boolean = false
 )
 
 data class MainUiState(
@@ -56,6 +57,7 @@ interface WakeBoxActions {
     fun upsertAlarm(alarm: Alarm)
     fun deleteAlarm(alarmId: String)
     fun toggleAlarm(alarmId: String, enabled: Boolean)
+    fun toggleSkipNext(alarmId: String)
     /** Create (`id = ""`) or edit a timer preset; `startNow` immediately starts the countdown. */
     fun upsertTimer(timer: WakeTimer, startNow: Boolean = false)
     fun deleteTimer(timerId: String)
@@ -63,6 +65,10 @@ interface WakeBoxActions {
     fun pauseTimer(timerId: String)
     fun resumeTimer(timerId: String)
     fun cancelTimer(timerId: String)
+    fun addTimerMinutes(timerId: String, minutes: Int)
+    fun testRing()
+    fun exportBackupJson(): String
+    fun importBackupJson(rawJson: String, onResult: (String) -> Unit)
     fun updateSettings(settings: WakeBoxSettings)
     fun previewRingtone(ringtoneUri: String?, volumePct: Int)
     fun stopPreview()

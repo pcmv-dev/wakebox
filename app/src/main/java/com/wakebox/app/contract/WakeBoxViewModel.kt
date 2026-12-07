@@ -1,10 +1,16 @@
 package com.wakebox.app.contract
 
 import android.app.Application
+import android.content.Intent
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.wakebox.app.WakeBoxApplication
+import com.wakebox.app.engine.AlarmCoordinator
 import com.wakebox.app.engine.NextTriggerCalculator
+import com.wakebox.app.service.AlarmForegroundService
+import com.wakebox.app.service.AlarmReceiver
+import com.wakebox.app.service.WakeLockHolder
 import com.wakebox.app.model.Alarm
 import com.wakebox.app.model.HardwareButtonAction
 import com.wakebox.app.model.RingState
@@ -64,7 +70,8 @@ class WakeBoxViewModel(application: Application) : AndroidViewModel(application)
                 AlarmUiItem(
                     alarm = alarm,
                     nextTriggerText = next?.let { formatter.format(it) },
-                    haSensorEntityId = slug?.let { "sensor.${entityPrefix}_next_alarm_$it" }
+                    haSensorEntityId = slug?.let { "sensor.${entityPrefix}_next_alarm_$it" },
+                    isNextSkipped = NextTriggerCalculator.isNextSkipped(alarm, now)
                 )
             }
 
@@ -150,6 +157,34 @@ class WakeBoxViewModel(application: Application) : AndroidViewModel(application)
     override fun toggleAlarm(alarmId: String, enabled: Boolean) {
         viewModelScope.launch {
             coordinator.toggleAlarm(alarmId, enabled)
+        }
+    }
+
+    override fun toggleSkipNext(alarmId: String) {
+        viewModelScope.launch { coordinator.toggleSkipNext(alarmId) }
+    }
+
+    override fun addTimerMinutes(timerId: String, minutes: Int) {
+        viewModelScope.launch { coordinator.addTimerTime(timerId, minutes * 60L) }
+    }
+
+    override fun testRing() {
+        WakeLockHolder.acquire(app)
+        val intent = Intent(app, AlarmForegroundService::class.java).apply {
+            action = AlarmForegroundService.ACTION_START_ALARM
+            putExtra(AlarmReceiver.EXTRA_ALARM_ID, AlarmCoordinator.TEST_RING_ID)
+            putExtra(AlarmReceiver.EXTRA_IS_SNOOZE, false)
+            putExtra(AlarmReceiver.EXTRA_SCHEDULED_AT_MILLIS, System.currentTimeMillis())
+        }
+        ContextCompat.startForegroundService(app, intent)
+    }
+
+    override fun exportBackupJson(): String = coordinator.exportBackupJson()
+
+    override fun importBackupJson(rawJson: String, onResult: (String) -> Unit) {
+        viewModelScope.launch {
+            val res = coordinator.importBackupJson(rawJson)
+            onResult(res.fold(onSuccess = { it }, onFailure = { "Import failed: ${it.message ?: "invalid backup"}" }))
         }
     }
 

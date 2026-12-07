@@ -34,6 +34,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.time.Clock
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.ZoneId
 import java.time.ZonedDateTime
@@ -492,6 +493,57 @@ class AlarmCoordinatorTest {
         coordinator.deleteTimer("timer_2")
         runCurrent()
         assertTrue("timer_2" in bridge.lastRemovedTimerSlugs)
+    }
+
+    @Test
+    fun `toggleSkipNext, addTimerTime, TEST_RING_ID, and backup export import work`() = runTest {
+        val now = ZonedDateTime.ofInstant(fixedInstant, zone) // 2026-12-04 05:30 Friday
+        val alarm = Alarm(
+            id = "work",
+            hour = 6,
+            minute = 0,
+            label = "Work",
+            daysOfWeek = setOf(DayOfWeek.FRIDAY, DayOfWeek.MONDAY)
+        )
+        val timer = WakeTimer(
+            id = "timer_nap",
+            label = "Nap Time",
+            durationSeconds = 1800L
+        )
+        val repo = FakeRepo(listOf(alarm), configuredSettings, initialTimers = listOf(timer))
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        coordinator.toggleSkipNext("work")
+        runCurrent()
+        assertTrue(NextTriggerCalculator.isNextSkipped(repo.alarms.value.first(), now))
+
+        coordinator.toggleSkipNext("work")
+        runCurrent()
+        assertFalse(NextTriggerCalculator.isNextSkipped(repo.alarms.value.first(), now))
+
+        coordinator.startTimer("timer_nap")
+        runCurrent()
+        coordinator.addTimerTime("timer_nap", 300L)
+        runCurrent()
+        assertEquals(now.plusSeconds(2100L), repo.timers.value.first().endsAt)
+
+        // Backup export & import resets running timers to idle while keeping alarms/settings.
+        val json = coordinator.exportBackupJson()
+        val importRes = coordinator.importBackupJson(json)
+        runCurrent()
+        assertTrue(importRes.isSuccess)
+        assertEquals(TimerStatus.IDLE, repo.timers.value.first().status)
+        assertEquals(1, repo.alarms.value.size)
+
+        // Test ring uses HA handshake when broker is configured.
+        coordinator.onAlarmFired(AlarmCoordinator.TEST_RING_ID, isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+        assertEquals("Test Ring", coordinator.activeSession.value?.alarmLabel)
+        assertEquals(AudioSource.HA_REMOTE, coordinator.activeSession.value?.audioSource)
+        coordinator.dismiss("user_swipe")
     }
 
     private class FakeRepo(
