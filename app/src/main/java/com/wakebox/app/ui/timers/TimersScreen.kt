@@ -169,8 +169,7 @@ private fun TimerCard(
             modifier = Modifier.padding(top = 10.dp)
         ) {
             WbChip(timer.audioMode.shortLabel())
-            if (timer.haEnabled) WbChip("HA events", accent = true)
-            if (item.haSensorEntityId != null) WbChip("HA sensor", accent = true)
+            if (timer.haEnabled) WbChip("HA sensor", accent = true)
         }
         Row(
             horizontalArrangement = Arrangement.spacedBy(8.dp),

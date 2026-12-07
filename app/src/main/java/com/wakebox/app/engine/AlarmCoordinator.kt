@@ -71,10 +71,21 @@ class AlarmCoordinator(
     suspend fun upsertTimer(timer: WakeTimer) {
         val current = repository.timers.value.toMutableList()
         val clamped = timer.copy(
-            durationSeconds = timer.durationSeconds.coerceIn(WakeTimer.MIN_DURATION_SECONDS, WakeTimer.MAX_DURATION_SECONDS)
+            durationSeconds = timer.durationSeconds.coerceIn(WakeTimer.MIN_DURATION_SECONDS, WakeTimer.MAX_DURATION_SECONDS),
+            exposeHaSensor = timer.haEnabled
         )
-        val validated = if (NextTriggerCalculator.validateExposedTimerSensor(clamped, current) != null) {
-            clamped.copy(exposeHaSensor = false)
+        val haCapReached = clamped.haEnabled &&
+            current.count { it.id != clamped.id && it.haEnabled } >= WakeTimer.MAX_EXPOSED_HA_SENSORS
+        val validated = if (haCapReached) {
+            clamped.copy(
+                haEnabled = false,
+                exposeHaSensor = false,
+                audioMode = if (clamped.audioMode == AlarmAudioMode.HA_REMOTE_WITH_FALLBACK) {
+                    AlarmAudioMode.PHONE_LOCAL
+                } else {
+                    clamped.audioMode
+                }
+            )
         } else {
             clamped
         }
@@ -142,10 +153,21 @@ class AlarmCoordinator(
 
     suspend fun upsertAlarm(alarm: Alarm) {
         val current = repository.alarms.value.toMutableList()
-        val validatedAlarm = if (NextTriggerCalculator.validateExposedSensor(alarm, current) != null) {
-            alarm.copy(exposeHaSensor = false)
+        val synced = alarm.copy(exposeHaSensor = alarm.haEnabled)
+        val haCapReached = synced.haEnabled &&
+            current.count { it.id != synced.id && it.haEnabled } >= Alarm.MAX_EXPOSED_HA_SENSORS
+        val validatedAlarm = if (haCapReached) {
+            synced.copy(
+                haEnabled = false,
+                exposeHaSensor = false,
+                audioMode = if (synced.audioMode == AlarmAudioMode.HA_REMOTE_WITH_FALLBACK) {
+                    AlarmAudioMode.PHONE_LOCAL
+                } else {
+                    synced.audioMode
+                }
+            )
         } else {
-            alarm
+            synced
         }
         val idx = current.indexOfFirst { it.id == validatedAlarm.id }
         if (idx >= 0) current[idx] = validatedAlarm else current.add(validatedAlarm)

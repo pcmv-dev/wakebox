@@ -162,31 +162,50 @@ private fun WakeBoxApp(state: MainUiState, actions: WakeBoxActions) {
     }
 }
 
-private fun newAlarm(state: MainUiState) = Alarm(
-    id = "",
-    hour = 7,
-    minute = 0,
-    label = "Morning",
-    enabled = true,
-    daysOfWeek = setOf(
-        DayOfWeek.MONDAY,
-        DayOfWeek.TUESDAY,
-        DayOfWeek.WEDNESDAY,
-        DayOfWeek.THURSDAY,
-        DayOfWeek.FRIDAY
-    ),
-    haEnabled = true,
-    audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
-    snoozeMinutes = state.settings.defaultSnoozeMinutes,
-    escalationMinutes = state.settings.defaultEscalationMinutes
-)
+private fun uniqueDefaultLabel(
+    primary: String,
+    fallbackPrefix: String,
+    existingSlugs: Set<String>
+): String {
+    if (Alarm.sensorSlugFor(primary) !in existingSlugs) return primary
+    var n = 2
+    while (Alarm.sensorSlugFor("$fallbackPrefix $n") in existingSlugs) n++
+    return "$fallbackPrefix $n"
+}
 
-private fun newTimer(state: MainUiState) = WakeTimer(
-    id = "",
-    label = "Nap Time",
-    durationSeconds = 2 * 3600L,
-    haEnabled = true,
-    audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
-    snoozeMinutes = 5,
-    escalationMinutes = state.settings.defaultEscalationMinutes
-)
+private fun newAlarm(state: MainUiState): Alarm {
+    val existingSlugs = state.alarms.mapNotNull { it.alarm.sensorSlug() }.toSet()
+    val haAvailable = state.alarms.count { it.alarm.haEnabled } < Alarm.MAX_EXPOSED_HA_SENSORS
+    return Alarm(
+        id = "",
+        hour = 7,
+        minute = 0,
+        label = uniqueDefaultLabel("Morning", "Alarm", existingSlugs),
+        enabled = true,
+        daysOfWeek = setOf(
+            DayOfWeek.MONDAY,
+            DayOfWeek.TUESDAY,
+            DayOfWeek.WEDNESDAY,
+            DayOfWeek.THURSDAY,
+            DayOfWeek.FRIDAY
+        ),
+        haEnabled = haAvailable,
+        audioMode = if (haAvailable) AlarmAudioMode.HA_REMOTE_WITH_FALLBACK else AlarmAudioMode.PHONE_LOCAL,
+        snoozeMinutes = state.settings.defaultSnoozeMinutes,
+        escalationMinutes = state.settings.defaultEscalationMinutes
+    )
+}
+
+private fun newTimer(state: MainUiState): WakeTimer {
+    val existingSlugs = state.timers.mapNotNull { it.timer.sensorSlug() }.toSet()
+    val haAvailable = state.timers.count { it.timer.haEnabled } < WakeTimer.MAX_EXPOSED_HA_SENSORS
+    return WakeTimer(
+        id = "",
+        label = uniqueDefaultLabel("Nap Time", "Timer", existingSlugs),
+        durationSeconds = 2 * 3600L,
+        haEnabled = haAvailable,
+        audioMode = if (haAvailable) AlarmAudioMode.HA_REMOTE_WITH_FALLBACK else AlarmAudioMode.PHONE_LOCAL,
+        snoozeMinutes = 5,
+        escalationMinutes = state.settings.defaultEscalationMinutes
+    )
+}

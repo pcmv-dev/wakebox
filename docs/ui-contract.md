@@ -24,7 +24,7 @@ This document defines the locked boundary between the **WakeBox Kotlin backend**
 
 | Field | Type | Description |
 | :--- | :--- | :--- |
-| `alarms` | `List<AlarmUiItem>` | Sorted list of alarms + computed `nextTriggerText` (`EEE h:mm a` or `EEE HH:mm`) + `haSensorEntityId` (`sensor.<prefix>_next_alarm_<slug>` when `exposeHaSensor == true`, else `null`). Each `Alarm` carries `haEnabled` (independent HA trigger flag), `exposeHaSensor` (opt-in per-alarm sensor, capped at 5), `audioMode` (`HA_REMOTE_WITH_FALLBACK`, `PHONE_LOCAL`, `SILENT_VIBRATE_ONLY`), `ringtoneUri` (`null` = bundled/system default, `""` = silent, or content URI), and `ringtoneTitle`. |
+| `alarms` | `List<AlarmUiItem>` | Sorted list of alarms + computed `nextTriggerText` (`EEE h:mm a` or `EEE HH:mm`) + `haSensorEntityId` (`sensor.<prefix>_next_alarm_<slug>` when `haEnabled == true`, else `null`). Each `Alarm` has a unique label, `haEnabled` (auto-exposes an HA sensor, capped at 5), `audioMode` (`HA_REMOTE_WITH_FALLBACK`, `PHONE_LOCAL`, `SILENT_VIBRATE_ONLY`), `ringtoneUri` (`null` = bundled/system default, `""` = silent, or content URI), and `ringtoneTitle`. |
 | `timers` | `List<TimerUiItem>` | Reusable countdown timer presets (`WakeTimer` + optional `haSensorEntityId`: `sensor.<prefix>_timer_<slug>`). |
 | `exposedTimerSensorCount` | `Int` | Count of timers currently exposed as dedicated HA sensors (`0..5`). |
 | `nextAlarmText` | `String?` | Soonest enabled alarm of any type. |

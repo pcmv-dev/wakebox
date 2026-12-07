@@ -78,7 +78,6 @@ fun TimerEditorScreen(
     var label by remember { mutableStateOf(initial.label) }
     var audioMode by remember { mutableStateOf(initial.audioMode) }
     var haEnabled by remember { mutableStateOf(initial.haEnabled) }
-    var exposeSensor by remember { mutableStateOf(initial.exposeHaSensor) }
     var ringtoneUri by remember { mutableStateOf(initial.ringtoneUri) }
     var ringtoneTitle by remember { mutableStateOf(initial.ringtoneTitle) }
     var snoozeMinutes by remember { mutableIntStateOf(initial.snoozeMinutes) }
@@ -108,26 +107,22 @@ fun TimerEditorScreen(
     BackHandler(onBack = onClose)
 
     val totalSeconds = (hours * 3600L + minutes * 60L).coerceAtLeast(WakeTimer.MIN_DURATION_SECONDS)
-    val otherExposed = existingTimers.count { it.id != initial.id && it.exposeHaSensor }
-    val exposedCount = otherExposed + if (exposeSensor) 1 else 0
-    val canToggleSensor = exposeSensor || otherExposed < WakeTimer.MAX_EXPOSED_HA_SENSORS
+    val otherHaCount = existingTimers.count { it.id != initial.id && it.haEnabled }
+    val haCount = otherHaCount + if (haEnabled) 1 else 0
+    val canEnableHa = haEnabled || otherHaCount < WakeTimer.MAX_EXPOSED_HA_SENSORS
     val entityPrefix = settings.normalizedEntityPrefix()
     val candidateSlug = Alarm.sensorSlugFor(label)
-    val initialSlug = if (initial.exposeHaSensor) initial.sensorSlug() else null
-    val sensorError = if (exposeSensor) {
-        NextTriggerCalculator.validateExposedTimerSensor(
-            candidate = initial.copy(label = label, exposeHaSensor = true),
-            existingTimers = existingTimers
-        )
-    } else {
-        null
-    }
+    val initialSlug = if (!isNew && initial.haEnabled) initial.sensorSlug() else null
+    val validationError = NextTriggerCalculator.validateExposedTimerSensor(
+        candidate = initial.copy(label = label, haEnabled = haEnabled),
+        existingTimers = existingTimers
+    )
 
     fun buildTimer(): WakeTimer = initial.copy(
-        label = label.trim().ifBlank { "Timer" },
+        label = label.trim(),
         durationSeconds = totalSeconds,
         haEnabled = haEnabled,
-        exposeHaSensor = exposeSensor,
+        exposeHaSensor = haEnabled,
         audioMode = audioMode,
         ringtoneUri = ringtoneUri,
         ringtoneTitle = ringtoneTitle,
@@ -154,7 +149,7 @@ fun TimerEditorScreen(
                 if (isNew || isIdle) {
                     TonalButton(
                         text = "Save",
-                        enabled = sensorError == null,
+                        enabled = validationError == null,
                         onClick = {
                             actions.stopPreview()
                             actions.upsertTimer(buildTimer(), startNow = false)
@@ -163,7 +158,7 @@ fun TimerEditorScreen(
                     )
                     PrimaryButton(
                         text = "Save & Start",
-                        enabled = sensorError == null,
+                        enabled = validationError == null,
                         onClick = {
                             actions.stopPreview()
                             actions.upsertTimer(buildTimer(), startNow = true)
@@ -173,7 +168,7 @@ fun TimerEditorScreen(
                 } else {
                     PrimaryButton(
                         text = "Save",
-                        enabled = sensorError == null,
+                        enabled = validationError == null,
                         onClick = {
                             actions.stopPreview()
                             actions.upsertTimer(buildTimer(), startNow = false)
@@ -251,6 +246,9 @@ fun TimerEditorScreen(
             placeholder = "Nap Time",
             onValueChange = { label = it }
         )
+        if (validationError != null && !validationError.startsWith("Maximum")) {
+            TimerHintText(validationError, Wb.Bad)
+        }
 
         SectionLabel("Sound")
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -260,6 +258,7 @@ fun TimerEditorScreen(
                     subtitle = mode.description(),
                     selected = audioMode == mode,
                     onClick = {
+                        if (mode == AlarmAudioMode.HA_REMOTE_WITH_FALLBACK && !canEnableHa) return@OptionCard
                         audioMode = mode
                         if (mode == AlarmAudioMode.HA_REMOTE_WITH_FALLBACK) haEnabled = true
                     }
@@ -270,7 +269,9 @@ fun TimerEditorScreen(
         Spacer(Modifier.height(8.dp))
         SwitchRow(
             title = "Send events to Home Assistant",
+            subtitle = "$haCount of ${WakeTimer.MAX_EXPOSED_HA_SENSORS} HA sensors used",
             checked = haEnabled,
+            enabled = canEnableHa,
             onChange = { checked ->
                 haEnabled = checked
                 if (!checked && audioMode == AlarmAudioMode.HA_REMOTE_WITH_FALLBACK) {
@@ -278,21 +279,14 @@ fun TimerEditorScreen(
                 }
             }
         )
-        SwitchRow(
-            title = "Expose as HA sensor",
-            subtitle = "$exposedCount of ${WakeTimer.MAX_EXPOSED_HA_SENSORS} used",
-            checked = exposeSensor,
-            enabled = canToggleSensor,
-            onChange = { exposeSensor = it }
-        )
         when {
-            !canToggleSensor -> TimerHintText(
-                "Max ${WakeTimer.MAX_EXPOSED_HA_SENSORS} HA timer sensors reached. Turn one off to add another.",
+            !canEnableHa -> TimerHintText(
+                "Max ${WakeTimer.MAX_EXPOSED_HA_SENSORS} Home Assistant timers reached. Disable HA on one to add another.",
                 Wb.Warn
             )
-            exposeSensor && sensorError != null -> TimerHintText(sensorError, Wb.Bad)
-            exposeSensor && candidateSlug != null -> {
-                TimerHintText("Entity: sensor.${entityPrefix}_timer_$candidateSlug", Wb.Ok)
+            haEnabled && validationError != null -> TimerHintText(validationError, Wb.Bad)
+            haEnabled && candidateSlug != null -> {
+                TimerHintText("HA sensor: sensor.${entityPrefix}_timer_$candidateSlug", Wb.Ok)
                 if (initialSlug != null && initialSlug != candidateSlug) {
                     TimerHintText(
                         "Renaming removes sensor.${entityPrefix}_timer_$initialSlug in HA.",

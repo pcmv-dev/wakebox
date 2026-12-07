@@ -83,7 +83,6 @@ fun AlarmEditorScreen(
     var days by remember { mutableStateOf(initial.daysOfWeek) }
     var audioMode by remember { mutableStateOf(initial.audioMode) }
     var haEnabled by remember { mutableStateOf(initial.haEnabled) }
-    var exposeSensor by remember { mutableStateOf(initial.exposeHaSensor) }
     var ringtoneUri by remember { mutableStateOf(initial.ringtoneUri) }
     var ringtoneTitle by remember { mutableStateOf(initial.ringtoneTitle) }
     var snoozeMinutes by remember { mutableIntStateOf(initial.snoozeMinutes) }
@@ -131,20 +130,16 @@ fun AlarmEditorScreen(
 
     BackHandler(onBack = onClose)
 
-    val otherExposed = existingAlarms.count { it.id != initial.id && it.exposeHaSensor }
-    val exposedCount = otherExposed + if (exposeSensor) 1 else 0
-    val canToggleSensor = exposeSensor || otherExposed < Alarm.MAX_EXPOSED_HA_SENSORS
+    val otherHaCount = existingAlarms.count { it.id != initial.id && it.haEnabled }
+    val haCount = otherHaCount + if (haEnabled) 1 else 0
+    val canEnableHa = haEnabled || otherHaCount < Alarm.MAX_EXPOSED_HA_SENSORS
     val entityPrefix = settings.normalizedEntityPrefix()
     val candidateSlug = Alarm.sensorSlugFor(label)
-    val initialSlug = if (initial.exposeHaSensor) initial.sensorSlug() else null
-    val sensorError = if (exposeSensor) {
-        NextTriggerCalculator.validateExposedSensor(
-            candidate = initial.copy(label = label, exposeHaSensor = true),
-            existingAlarms = existingAlarms
-        )
-    } else {
-        null
-    }
+    val initialSlug = if (!isNew && initial.haEnabled) initial.sensorSlug() else null
+    val validationError = NextTriggerCalculator.validateExposedSensor(
+        candidate = initial.copy(label = label, haEnabled = haEnabled),
+        existingAlarms = existingAlarms
+    )
 
     Column(
         modifier = Modifier
@@ -163,17 +158,17 @@ fun AlarmEditorScreen(
             }
             PrimaryButton(
                 text = "Save",
-                enabled = sensorError == null,
+                enabled = validationError == null,
                 onClick = {
                     actions.stopPreview()
                     actions.upsertAlarm(
                         initial.copy(
                             hour = hour,
                             minute = minute,
-                            label = label.trim().ifBlank { "Alarm" },
+                            label = label.trim(),
                             daysOfWeek = days,
                             haEnabled = haEnabled,
-                            exposeHaSensor = exposeSensor,
+                            exposeHaSensor = haEnabled,
                             audioMode = audioMode,
                             ringtoneUri = ringtoneUri,
                             ringtoneTitle = ringtoneTitle,
@@ -214,6 +209,9 @@ fun AlarmEditorScreen(
         )
 
         WbTextField(label = "Label", value = label, onValueChange = { label = it })
+        if (validationError != null && !validationError.startsWith("Maximum")) {
+            HintText(validationError, Wb.Bad)
+        }
 
         SectionLabel("Sound")
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -223,6 +221,7 @@ fun AlarmEditorScreen(
                     subtitle = mode.description(),
                     selected = audioMode == mode,
                     onClick = {
+                        if (mode == AlarmAudioMode.HA_REMOTE_WITH_FALLBACK && !canEnableHa) return@OptionCard
                         audioMode = mode
                         if (mode == AlarmAudioMode.HA_REMOTE_WITH_FALLBACK) haEnabled = true
                     }
@@ -233,7 +232,9 @@ fun AlarmEditorScreen(
         Spacer(Modifier.height(8.dp))
         SwitchRow(
             title = "Send events to Home Assistant",
+            subtitle = "$haCount of ${Alarm.MAX_EXPOSED_HA_SENSORS} HA sensors used",
             checked = haEnabled,
+            enabled = canEnableHa,
             onChange = { checked ->
                 haEnabled = checked
                 if (!checked && audioMode == AlarmAudioMode.HA_REMOTE_WITH_FALLBACK) {
@@ -241,21 +242,14 @@ fun AlarmEditorScreen(
                 }
             }
         )
-        SwitchRow(
-            title = "Expose as HA sensor",
-            subtitle = "$exposedCount of ${Alarm.MAX_EXPOSED_HA_SENSORS} used",
-            checked = exposeSensor,
-            enabled = canToggleSensor,
-            onChange = { exposeSensor = it }
-        )
         when {
-            !canToggleSensor -> HintText(
-                "Max ${Alarm.MAX_EXPOSED_HA_SENSORS} HA sensors reached. Turn one off to add another.",
+            !canEnableHa -> HintText(
+                "Max ${Alarm.MAX_EXPOSED_HA_SENSORS} Home Assistant alarms reached. Disable HA on one to add another.",
                 Wb.Warn
             )
-            exposeSensor && sensorError != null -> HintText(sensorError, Wb.Bad)
-            exposeSensor && candidateSlug != null -> {
-                HintText("Entity: sensor.${entityPrefix}_next_alarm_$candidateSlug", Wb.Ok)
+            haEnabled && validationError != null -> HintText(validationError, Wb.Bad)
+            haEnabled && candidateSlug != null -> {
+                HintText("HA sensor: sensor.${entityPrefix}_next_alarm_$candidateSlug", Wb.Ok)
                 if (initialSlug != null && initialSlug != candidateSlug) {
                     HintText(
                         "Renaming removes sensor.${entityPrefix}_next_alarm_$initialSlug in HA.",

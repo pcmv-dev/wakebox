@@ -479,7 +479,8 @@ class AlarmCoordinatorTest {
         timers.forEach { coordinator.upsertTimer(it) }
         runCurrent()
 
-        assertEquals(5, repo.timers.value.count { it.exposeHaSensor })
+        assertEquals(5, repo.timers.value.count { it.haEnabled })
+        assertFalse(repo.timers.value.last().haEnabled)
         assertFalse(repo.timers.value.last().exposeHaSensor)
         assertEquals(listOf("timer_1", "timer_2", "timer_3", "timer_4", "timer_5"), bridge.lastExposedTimerSlugs)
 

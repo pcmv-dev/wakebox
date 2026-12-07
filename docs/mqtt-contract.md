@@ -44,14 +44,14 @@ Published (`retain=true`, `QoS=1`) whenever an alarm is created/edited/toggled/d
 - `next_alarm_id`: string or `null`
 - `next_alarm_label`: string or `null`
 - `next_alarm_ha_enabled`: boolean or `null`
-- `exposed_alarms`: object keyed by sanitized alarm slug (up to `5` opt-in alarms where `expose_ha_sensor == true`):
+- `exposed_alarms`: object keyed by sanitized alarm slug (up to `5` alarms where `ha_enabled == true`):
   - `next_trigger`: ISO-8601 string or `null` (`null` / HA `unknown` when that alarm is disabled; never shifted by snooze)
   - `label`: original alarm label
   - `enabled`: boolean
   - `ha_enabled`: boolean
   - `audio_mode`: `"ha_remote_fallback" | "phone_local" | "silent_vibrate"`
   - `days`: array of 3-letter lowercase weekdays (`["mon", "tue", ...]`, empty for one-shot)
-- `exposed_timers`: object keyed by sanitized timer slug (up to `5` opt-in timers where `expose_ha_sensor == true`):
+- `exposed_timers`: object keyed by sanitized timer slug (up to `5` timers where `ha_enabled == true`):
   - `ends_at`: ISO-8601 string or `null` (`null` / HA `unknown` when idle or paused)
   - `label`: original timer label
   - `status`: `"idle" | "running" | "paused"`

@@ -60,7 +60,7 @@ class WakeBoxViewModel(application: Application) : AndroidViewModel(application)
             .sortedWith(compareBy({ it.hour }, { it.minute }))
             .map { alarm ->
                 val next = NextTriggerCalculator.nextTriggerFor(alarm, now)
-                val slug = if (alarm.exposeHaSensor) alarm.sensorSlug() else null
+                val slug = if (alarm.haEnabled) alarm.sensorSlug() else null
                 AlarmUiItem(
                     alarm = alarm,
                     nextTriggerText = next?.let { formatter.format(it) },
@@ -78,10 +78,10 @@ class WakeBoxViewModel(application: Application) : AndroidViewModel(application)
         MainUiState(
             alarms = items,
             timers = base.timers.map { timer ->
-                val slug = if (timer.exposeHaSensor) timer.sensorSlug() else null
+                val slug = if (timer.haEnabled) timer.sensorSlug() else null
                 TimerUiItem(timer = timer, haSensorEntityId = slug?.let { "sensor.${entityPrefix}_timer_$it" })
             },
-            exposedTimerSensorCount = base.timers.count { it.exposeHaSensor },
+            exposedTimerSensorCount = base.timers.count { it.haEnabled },
             nextAlarmText = summary.nextAlarm?.let { formatter.format(it) },
             exposedSensorCount = summary.exposedAlarms.size,
             maxExposedSensors = Alarm.MAX_EXPOSED_HA_SENSORS,

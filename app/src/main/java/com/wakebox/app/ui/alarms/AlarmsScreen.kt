@@ -151,8 +151,7 @@ private fun AlarmCard(
             modifier = Modifier.padding(top = 10.dp)
         ) {
             WbChip(alarm.audioMode.shortLabel())
-            if (alarm.haEnabled) WbChip("HA events", accent = true)
-            if (item.haSensorEntityId != null) WbChip("HA sensor", accent = true)
+            if (alarm.haEnabled) WbChip("HA sensor", accent = true)
         }
         item.nextTriggerText?.let {
             Text(

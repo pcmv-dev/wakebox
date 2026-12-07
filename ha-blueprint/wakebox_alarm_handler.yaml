@@ -28,22 +28,30 @@ blueprint:
               value: alarm
             - label: Timers only
               value: timer
-    label_filter:
-      name: Label Filter (Optional)
+    include_sensors:
+      name: Only Handle These Alarms / Timers (Optional)
       description: >
-        Optional comma-separated WakeBox alarm/timer labels to match (case-insensitive, e.g. "Work" or "Nap Time").
-        Leave empty to handle all labels.
-      default: ""
+        Pick specific WakeBox alarm or timer sensors to handle (leave empty to handle all).
+      default: []
       selector:
-        text: {}
-    exclude_labels:
-      name: Exclude Labels (Optional)
+        entity:
+          multiple: true
+          filter:
+            - domain: sensor
+              integration: mqtt
+              device_class: timestamp
+    exclude_sensors:
+      name: Exclude Alarms / Timers (Optional)
       description: >
-        Optional comma-separated WakeBox alarm/timer labels to ignore (case-insensitive, e.g. "Work").
-        Useful when a separate automation handles that label.
-      default: ""
+        Pick specific WakeBox alarm or timer sensors to ignore (useful when another automation handles them).
+      default: []
       selector:
-        text: {}
+        entity:
+          multiple: true
+          filter:
+            - domain: sensor
+              integration: mqtt
+              device_class: timestamp
     person_entity:
       name: Person Entity (Optional)
       description: If set, HA speaker playback only runs when this person is 'home' (otherwise sends immediate NACK).
@@ -110,8 +118,8 @@ mode: restart
 variables:
   wb_device_id: !input device_id
   wb_kind_filter: !input event_kind_filter
-  wb_label_filter: !input label_filter
-  wb_exclude_labels: !input exclude_labels
+  wb_include_sensors: !input include_sensors
+  wb_exclude_sensors: !input exclude_sensors
   wb_person: !input person_entity
   wb_toggle: !input alarm_toggle_entity
   wb_speaker: !input media_player_entity
@@ -136,9 +144,17 @@ conditions:
   - condition: template
     value_template: >-
       {% set lbl = trigger.payload_json.alarm_label | default('') | lower | trim %}
-      {% set inc = wb_label_filter.split(',') | map('trim') | map('lower') | reject('equalto', '') | list %}
-      {% set exc = wb_exclude_labels.split(',') | map('trim') | map('lower') | reject('equalto', '') | list %}
-      {{ (inc | length == 0 or lbl in inc) and (lbl not in exc) }}
+      {% set inc = namespace(labels=[]) %}
+      {% for e in (wb_include_sensors if wb_include_sensors is iterable and wb_include_sensors is not string else [wb_include_sensors]) %}
+        {% set l = state_attr(e, 'label') | default('') | lower | trim %}
+        {% if l != '' %}{% set inc.labels = inc.labels + [l] %}{% endif %}
+      {% endfor %}
+      {% set exc = namespace(labels=[]) %}
+      {% for e in (wb_exclude_sensors if wb_exclude_sensors is iterable and wb_exclude_sensors is not string else [wb_exclude_sensors]) %}
+        {% set l = state_attr(e, 'label') | default('') | lower | trim %}
+        {% if l != '' %}{% set exc.labels = exc.labels + [l] %}{% endif %}
+      {% endfor %}
+      {{ (inc.labels | length == 0 or lbl in inc.labels) and (lbl not in exc.labels) }}
 
 actions:
   - variables:

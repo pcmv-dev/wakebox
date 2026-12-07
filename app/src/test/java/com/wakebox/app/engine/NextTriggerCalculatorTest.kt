@@ -54,9 +54,9 @@ class NextTriggerCalculatorTest {
     @Test
     fun `computeNextAlarms tracks soonest alarm and exposed HA sensors including disabled`() {
         val now = ZonedDateTime.of(2026, 12, 3, 14, 0, 0, 0, zone)
-        val nap = Alarm(id = "nap", hour = 15, minute = 0, label = "Power Nap", haEnabled = false, exposeHaSensor = false, enabled = true)
-        val work = Alarm(id = "work", hour = 5, minute = 30, label = "Work", haEnabled = true, exposeHaSensor = true, enabled = true)
-        val laundry = Alarm(id = "laundry", hour = 16, minute = 0, label = "Laundry", haEnabled = false, exposeHaSensor = true, enabled = false)
+        val nap = Alarm(id = "nap", hour = 15, minute = 0, label = "Power Nap", haEnabled = false, enabled = true)
+        val work = Alarm(id = "work", hour = 5, minute = 30, label = "Work", haEnabled = true, enabled = true)
+        val laundry = Alarm(id = "laundry", hour = 16, minute = 0, label = "Laundry", haEnabled = true, enabled = false)
 
         val summary = NextTriggerCalculator.computeNextAlarms(listOf(nap, work, laundry), now)
 
@@ -79,15 +79,16 @@ class NextTriggerCalculatorTest {
         assertNull(Alarm.sensorSlugFor("!!!"))
 
         val existing = (1..5).map { idx ->
-            Alarm(id = "a$idx", hour = 5 + idx, minute = 0, label = "Slot $idx", exposeHaSensor = true)
+            Alarm(id = "a$idx", hour = 5 + idx, minute = 0, label = "Slot $idx", haEnabled = true)
         }
-        val extra = Alarm(id = "a6", hour = 12, minute = 0, label = "Extra", exposeHaSensor = true)
+        val extra = Alarm(id = "a6", hour = 12, minute = 0, label = "Extra", haEnabled = true)
         assertNotNull(NextTriggerCalculator.validateExposedSensor(extra, existing))
 
-        val duplicate = Alarm(id = "dup", hour = 8, minute = 0, label = "Slot 1!", exposeHaSensor = true)
+        // Duplicate label is rejected even when haEnabled is false.
+        val duplicate = Alarm(id = "dup", hour = 8, minute = 0, label = "Slot 1!", haEnabled = false)
         assertNotNull(NextTriggerCalculator.validateExposedSensor(duplicate, existing.take(2)))
 
-        val symbolOnly = Alarm(id = "sym", hour = 8, minute = 0, label = "***", exposeHaSensor = true)
+        val symbolOnly = Alarm(id = "sym", hour = 8, minute = 0, label = "***", haEnabled = false)
         assertNotNull(NextTriggerCalculator.validateExposedSensor(symbolOnly, emptyList()))
 
         val validEdit = existing.first().copy(label = "Slot 1 Renamed")
@@ -145,23 +146,23 @@ class NextTriggerCalculatorTest {
         assertNull(washExposed.endsAt)
 
         val five = (1..5).map { idx ->
-            WakeTimer(id = "timer_$idx", label = "Slot $idx", exposeHaSensor = true)
+            WakeTimer(id = "timer_$idx", label = "Slot $idx", haEnabled = true)
         }
         assertNotNull(
             NextTriggerCalculator.validateExposedTimerSensor(
-                WakeTimer(id = "timer_6", label = "Extra", exposeHaSensor = true),
+                WakeTimer(id = "timer_6", label = "Extra", haEnabled = true),
                 five
             )
         )
         assertNotNull(
             NextTriggerCalculator.validateExposedTimerSensor(
-                WakeTimer(id = "timer_dup", label = "Slot 1!", exposeHaSensor = true),
+                WakeTimer(id = "timer_dup", label = "Slot 1!", haEnabled = false),
                 five.take(2)
             )
         )
         assertNotNull(
             NextTriggerCalculator.validateExposedTimerSensor(
-                WakeTimer(id = "timer_sym", label = "!!!", exposeHaSensor = true),
+                WakeTimer(id = "timer_sym", label = "!!!", haEnabled = false),
                 emptyList()
             )
         )
