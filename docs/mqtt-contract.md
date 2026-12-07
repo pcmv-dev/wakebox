@@ -22,6 +22,7 @@ Status: locked specification (v1). Last updated: 2026-12-03.
 | :--- | :--- | :---: | :---: | :--- |
 | `<discovery_prefix>/device/wakebox_<device_id>/config` | App → HA | `true` | `1` | Atomic HA MQTT Device Discovery payload (creates device + 10 static entities) |
 | `<discovery_prefix>/sensor/wakebox_<device_id>/alarm_<slug>/config` | App → HA | `true` | `1` | Per-alarm opt-in HA sensor discovery (up to 5); empty payload (`""`) deletes entity on alarm delete/rename |
+| `<discovery_prefix>/sensor/wakebox_<device_id>/timer_<slug>/config` | App → HA | `true` | `1` | Per-timer opt-in HA sensor discovery (up to 5); empty payload (`""`) deletes entity on timer delete/rename |
 | `wakebox/<device_id>/state` | App → HA | `true` | `1` | Canonical alarm state snapshot (`idle`, `ringing`, `snoozed`, etc.) |
 | `wakebox/<device_id>/health` | App → HA | `true` | `1` | Periodic `WorkManager` heartbeat & permission health snapshot |
 | `wakebox/<device_id>/event` | App → HA | `false` | `1` | Real-time lifecycle events (`ring`, `snooze`, `dismiss`, `escalate`, `fallback`, `missed`) |
@@ -50,11 +51,20 @@ Published (`retain=true`, `QoS=1`) whenever an alarm is created/edited/toggled/d
   - `ha_enabled`: boolean
   - `audio_mode`: `"ha_remote_fallback" | "phone_local" | "silent_vibrate"`
   - `days`: array of 3-letter lowercase weekdays (`["mon", "tue", ...]`, empty for one-shot)
+- `exposed_timers`: object keyed by sanitized timer slug (up to `5` opt-in timers where `expose_ha_sensor == true`):
+  - `ends_at`: ISO-8601 string or `null` (`null` / HA `unknown` when idle or paused)
+  - `label`: original timer label
+  - `status`: `"idle" | "running" | "paused"`
+  - `duration_s`: configured duration in seconds
+  - `remaining_s`: remaining seconds when running/paused, or `null` when idle
+  - `ha_enabled`: boolean
+  - `audio_mode`: `"ha_remote_fallback" | "phone_local" | "silent_vibrate"`
 - `snooze_until`: ISO-8601 string or `null`
 - `snooze_count`: integer (resets to `0` on dismiss)
 - `active_alarm_id`: string or `null`
 - `active_alarm_label`: string or `null`
 - `active_event_id`: string or `null`
+- `active_kind`: `"alarm" | "timer"` or `null`
 - `audio_source`: `"none" | "ha_remote" | "phone_local" | "both"`
 - `updated_at`: ISO-8601 string
 
@@ -137,6 +147,7 @@ Published (`retain=false`, `QoS=1`) on real-time transitions. Uses `event_type` 
 - `schema_version`: integer (`1`)
 - `event_type`: `"ring" | "snooze" | "dismiss" | "escalate" | "fallback" | "missed"`
 - `event_id`: unique string per ring cycle (e.g., `20261204T053000-a1b2c3`)
+- `kind`: `"alarm" | "timer"`
 - `alarm_id`: string
 - `alarm_label`: string
 - `ha_enabled`: boolean
@@ -230,6 +241,7 @@ Publishing an atomic payload to `homeassistant/device/wakebox_joel_phone/config`
 | `cmps.last_heartbeat` | `sensor.wakebox_last_heartbeat` | `sensor` (`timestamp`, diagnostic) | `wakebox/joel_phone/health` |
 | `cmps.alarm` | `event.wakebox_alarm` | `event` | `wakebox/joel_phone/event` |
 | `.../alarm_<slug>/config` *(max 5)* | `sensor.wakebox_next_alarm_<slug>` | `sensor` (`timestamp`) | `wakebox/joel_phone/state` |
+| `.../timer_<slug>/config` *(max 5)* | `sensor.wakebox_timer_<slug>` | `sensor` (`timestamp`) | `wakebox/joel_phone/state` |
 
 ### Base Device Discovery Payload (`homeassistant/device/wakebox_joel_phone/config`)
 
@@ -371,6 +383,34 @@ Publishing an atomic payload to `homeassistant/device/wakebox_joel_phone/config`
   "value_template": "{{ (value_json.get('exposed_alarms', {}).get('work') or {}).get('next_trigger') or none }}",
   "json_attributes_topic": "wakebox/joel_phone/state",
   "json_attributes_template": "{% set a = value_json.get('exposed_alarms', {}).get('work') or {} %}{{ {'label': a.get('label'), 'enabled': a.get('enabled'), 'ha_enabled': a.get('ha_enabled'), 'audio_mode': a.get('audio_mode'), 'days': a.get('days', [])} | tojson }}",
+  "device": {
+    "identifiers": ["wakebox_joel_phone"],
+    "name": "WakeBox",
+    "manufacturer": "WakeBox",
+    "model": "WakeBox Android",
+    "sw_version": "0.1.0"
+  },
+  "origin": {
+    "name": "WakeBox",
+    "sw": "0.1.0",
+    "url": "https://github.com/wakebox-app/wakebox"
+  }
+}
+```
+
+### Opt-In Per-Timer Discovery Payload (`homeassistant/sensor/wakebox_joel_phone/timer_nap_time/config`)
+
+```json
+{
+  "name": "Timer (Nap Time)",
+  "default_entity_id": "sensor.wakebox_timer_nap_time",
+  "unique_id": "wakebox_joel_phone_timer_nap_time",
+  "device_class": "timestamp",
+  "icon": "mdi:timer-outline",
+  "state_topic": "wakebox/joel_phone/state",
+  "value_template": "{{ (value_json.get('exposed_timers', {}).get('nap_time') or {}).get('ends_at') or none }}",
+  "json_attributes_topic": "wakebox/joel_phone/state",
+  "json_attributes_template": "{% set t = value_json.get('exposed_timers', {}).get('nap_time') or {} %}{{ {'label': t.get('label'), 'status': t.get('status'), 'duration_s': t.get('duration_s'), 'remaining_s': t.get('remaining_s'), 'ha_enabled': t.get('ha_enabled'), 'audio_mode': t.get('audio_mode')} | tojson }}",
   "device": {
     "identifiers": ["wakebox_joel_phone"],
     "name": "WakeBox",

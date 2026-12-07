@@ -7,6 +7,7 @@ import com.wakebox.app.model.AlarmAudioMode
 import com.wakebox.app.model.HardwareButtonAction
 import com.wakebox.app.model.RuntimeAlarmState
 import com.wakebox.app.model.WakeBoxSettings
+import com.wakebox.app.model.WakeTimer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,8 +23,10 @@ interface WakeBoxRepository {
     val alarms: StateFlow<List<Alarm>>
     val settings: StateFlow<WakeBoxSettings>
     val runtimeState: StateFlow<RuntimeAlarmState>
+    val timers: StateFlow<List<WakeTimer>>
 
     suspend fun saveAlarms(alarms: List<Alarm>)
+    suspend fun saveTimers(timers: List<WakeTimer>)
     suspend fun updateSettings(settings: WakeBoxSettings)
     suspend fun updateRuntimeState(runtimeState: RuntimeAlarmState)
 }
@@ -42,6 +45,7 @@ class WakeBoxStore(context: Context) : WakeBoxRepository {
     private val alarmsFile = File(storageDir, "alarms.json")
     private val settingsFile = File(storageDir, "settings.json")
     private val runtimeFile = File(storageDir, "runtime_state.json")
+    private val timersFile = File(storageDir, "timers.json")
 
     private val mutex = Mutex()
 
@@ -53,6 +57,61 @@ class WakeBoxStore(context: Context) : WakeBoxRepository {
 
     private val _runtimeState = MutableStateFlow(loadRuntimeState())
     override val runtimeState: StateFlow<RuntimeAlarmState> = _runtimeState.asStateFlow()
+
+    private val _timers = MutableStateFlow(loadTimers())
+    override val timers: StateFlow<List<WakeTimer>> = _timers.asStateFlow()
+
+    override suspend fun saveTimers(timers: List<WakeTimer>) {
+        mutex.withLock {
+            val arr = JSONArray()
+            timers.forEach { t ->
+                arr.put(JSONObject().apply {
+                    put("id", t.id)
+                    put("label", t.label)
+                    put("durationSeconds", t.durationSeconds)
+                    put("endsAt", t.endsAt?.toString() ?: JSONObject.NULL)
+                    put("pausedRemainingSeconds", t.pausedRemainingSeconds ?: JSONObject.NULL)
+                    put("haEnabled", t.haEnabled)
+                    put("exposeHaSensor", t.exposeHaSensor)
+                    put("audioMode", t.audioMode.wireName)
+                    put("ringtoneUri", t.ringtoneUri ?: JSONObject.NULL)
+                    put("ringtoneTitle", t.ringtoneTitle)
+                    put("snoozeMinutes", t.snoozeMinutes)
+                    put("escalationMinutes", t.escalationMinutes)
+                })
+            }
+            writeAtomic(timersFile, arr.toString())
+            _timers.value = timers
+        }
+    }
+
+    private fun loadTimers(): List<WakeTimer> {
+        if (!timersFile.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(timersFile.readText(Charsets.UTF_8))
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    add(
+                        WakeTimer(
+                            id = o.getString("id"),
+                            label = o.optString("label", "Timer"),
+                            durationSeconds = o.optLong("durationSeconds", 30 * 60L),
+                            endsAt = if (o.isNull("endsAt")) null else runCatching { ZonedDateTime.parse(o.getString("endsAt")) }.getOrNull(),
+                            pausedRemainingSeconds = if (!o.has("pausedRemainingSeconds") || o.isNull("pausedRemainingSeconds")) null else o.getLong("pausedRemainingSeconds"),
+                            haEnabled = o.optBoolean("haEnabled", true),
+                            exposeHaSensor = o.optBoolean("exposeHaSensor", false),
+                            audioMode = AlarmAudioMode.fromWire(o.optString("audioMode")),
+                            ringtoneUri = if (!o.has("ringtoneUri") || o.isNull("ringtoneUri")) null else o.optString("ringtoneUri"),
+                            ringtoneTitle = o.optString("ringtoneTitle", "Default Alarm"),
+                            snoozeMinutes = o.optInt("snoozeMinutes", 5),
+                            escalationMinutes = o.optInt("escalationMinutes", 3)
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
 
     override suspend fun saveAlarms(alarms: List<Alarm>) {
         mutex.withLock {
@@ -116,6 +175,7 @@ class WakeBoxStore(context: Context) : WakeBoxRepository {
                 put("snoozeCount", runtimeState.snoozeCount)
                 put("lastPublishedDiscoveryHash", runtimeState.lastPublishedDiscoveryHash ?: JSONObject.NULL)
                 put("publishedExposedSlugs", JSONArray(runtimeState.publishedExposedSlugs.sorted()))
+                put("publishedTimerSlugs", JSONArray(runtimeState.publishedTimerSlugs.sorted()))
             }
             writeAtomic(runtimeFile, obj.toString())
             _runtimeState.value = runtimeState
@@ -234,12 +294,20 @@ class WakeBoxStore(context: Context) : WakeBoxRepository {
                     if (s.isNotBlank()) add(s)
                 }
             }
+            val timerSlugsArr = o.optJSONArray("publishedTimerSlugs") ?: JSONArray()
+            val publishedTimerSlugs = buildSet {
+                for (i in 0 until timerSlugsArr.length()) {
+                    val s = timerSlugsArr.optString(i, "")
+                    if (s.isNotBlank()) add(s)
+                }
+            }
             RuntimeAlarmState(
                 snoozeAlarmId = snoozeId,
                 snoozeUntil = snoozeUntil,
                 snoozeCount = o.optInt("snoozeCount", 0),
                 lastPublishedDiscoveryHash = lastDiscoveryHash,
-                publishedExposedSlugs = publishedSlugs
+                publishedExposedSlugs = publishedSlugs,
+                publishedTimerSlugs = publishedTimerSlugs
             )
         }.getOrDefault(RuntimeAlarmState())
     }

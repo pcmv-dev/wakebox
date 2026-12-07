@@ -5,11 +5,14 @@ import com.wakebox.app.model.AlarmEventPayload
 import com.wakebox.app.model.AlarmEventType
 import com.wakebox.app.model.AudioSource
 import com.wakebox.app.model.ExposedAlarmSensor
+import com.wakebox.app.model.ExposedTimerSensor
 import com.wakebox.app.model.HealthSnapshot
 import com.wakebox.app.model.NetworkType
 import com.wakebox.app.model.PermissionSnapshot
+import com.wakebox.app.model.RingKind
 import com.wakebox.app.model.RingState
 import com.wakebox.app.model.StateSnapshotPayload
+import com.wakebox.app.model.TimerStatus
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -213,5 +216,88 @@ class ContractJsonTest {
         assertEquals(7, cmd.hour)
         assertEquals(30, cmd.minute)
         assertEquals(true, cmd.enabled)
+    }
+
+    @Test
+    fun `exposed timer discovery, state exposed_timers, and event kind serialize cleanly`() {
+        val now = ZonedDateTime.of(2026, 12, 4, 14, 0, 0, 0, zone)
+        val endsAt = now.plusHours(2)
+
+        assertEquals(
+            "homeassistant/sensor/wakebox_pixel_9/timer_nap_time/config",
+            ContractJson.exposedTimerDiscoveryTopic("homeassistant", "pixel_9", "nap_time")
+        )
+
+        val exposedTimer = ExposedTimerSensor(
+            slug = "nap_time",
+            timerId = "timer_nap",
+            label = "Nap Time",
+            status = TimerStatus.RUNNING,
+            durationSeconds = 7200L,
+            remainingSeconds = 7200L,
+            haEnabled = true,
+            audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
+            endsAt = endsAt
+        )
+        val discoveryObj = JSONObject(
+            ContractJson.encodeExposedTimerDiscovery(
+                deviceId = "pixel_9",
+                appVersion = "0.1.0",
+                exposed = exposedTimer,
+                deviceName = "Bedroom Phone",
+                entityPrefix = "bedroom_alarm",
+                deviceModel = "Pixel 9"
+            )
+        )
+        assertEquals("sensor.bedroom_alarm_timer_nap_time", discoveryObj.getString("default_entity_id"))
+        assertEquals("wakebox_pixel_9_timer_nap_time", discoveryObj.getString("unique_id"))
+        assertTrue(discoveryObj.getString("value_template").contains("exposed_timers"))
+        assertTrue(discoveryObj.getString("value_template").contains("nap_time"))
+
+        val stateObj = JSONObject(
+            ContractJson.encodeState(
+                StateSnapshotPayload(
+                    state = RingState.RINGING,
+                    nextAlarm = null,
+                    nextAlarmId = null,
+                    nextAlarmLabel = null,
+                    nextAlarmHaEnabled = null,
+                    exposedTimers = listOf(exposedTimer),
+                    snoozeUntil = null,
+                    snoozeCount = 0,
+                    activeAlarmId = "timer_nap",
+                    activeAlarmLabel = "Nap Time",
+                    activeEventId = "ev1",
+                    activeKind = RingKind.TIMER,
+                    audioSource = AudioSource.HA_REMOTE,
+                    updatedAt = now
+                )
+            )
+        )
+        assertEquals("timer", stateObj.getString("active_kind"))
+        val napState = stateObj.getJSONObject("exposed_timers").getJSONObject("nap_time")
+        assertEquals("running", napState.getString("status"))
+        assertEquals(7200L, napState.getLong("duration_s"))
+        assertEquals(7200L, napState.getLong("remaining_s"))
+        assertFalse(napState.isNull("ends_at"))
+
+        val eventObj = JSONObject(
+            ContractJson.encodeEvent(
+                AlarmEventPayload(
+                    eventType = AlarmEventType.RING,
+                    eventId = "ev1",
+                    alarmId = "timer_nap",
+                    alarmLabel = "Nap Time",
+                    haEnabled = true,
+                    audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
+                    scheduledAt = endsAt,
+                    firedAt = endsAt,
+                    snoozeUntil = null,
+                    snoozeCount = 0,
+                    kind = RingKind.TIMER
+                )
+            )
+        )
+        assertEquals("timer", eventObj.getString("kind"))
     }
 }

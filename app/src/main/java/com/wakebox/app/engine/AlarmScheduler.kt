@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import com.wakebox.app.model.Alarm
 import com.wakebox.app.model.RuntimeAlarmState
+import com.wakebox.app.model.WakeTimer
 import com.wakebox.app.service.AlarmReceiver
 import com.wakebox.app.ui.MainActivity
 import java.time.ZonedDateTime
@@ -16,6 +17,24 @@ interface AlarmScheduler {
     fun scheduleSnooze(alarmId: String, triggerAt: ZonedDateTime)
     fun cancelSnooze()
     fun rescheduleAll(alarms: List<Alarm>, runtimeState: RuntimeAlarmState, now: ZonedDateTime): Int
+
+    fun scheduleTimer(timerId: String, triggerAt: ZonedDateTime) = Unit
+    fun cancelTimer(timerId: String) = Unit
+
+    /** Arms every running timer and cancels idle/paused ones. Returns the number armed. */
+    fun rescheduleTimers(timers: List<WakeTimer>): Int {
+        var count = 0
+        for (timer in timers) {
+            val endsAt = timer.endsAt
+            if (endsAt != null) {
+                scheduleTimer(timer.id, endsAt)
+                count++
+            } else {
+                cancelTimer(timer.id)
+            }
+        }
+        return count
+    }
 }
 
 class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
@@ -34,10 +53,43 @@ class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
     }
 
     override fun cancelAlarm(alarmId: String) {
+        cancelFireIntent(requestCodeFor(alarmId))
+    }
+
+    override fun scheduleTimer(timerId: String, triggerAt: ZonedDateTime) {
+        val triggerMillis = triggerAt.toInstant().toEpochMilli()
+        val fireIntent = buildFirePendingIntent(
+            requestCode = timerRequestCodeFor(timerId),
+            alarmId = timerId,
+            isSnooze = false,
+            scheduledAtMillis = triggerMillis
+        )
+        // Timers deliberately avoid setAlarmClock() so they never show up as the system
+        // "next alarm" (which other apps, e.g. the HA Companion next_alarm sensor, read).
+        // setExactAndAllowWhileIdle still fires on time in Doze for exact-alarm apps.
+        if (canScheduleExact()) {
+            alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, fireIntent)
+        } else {
+            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, fireIntent)
+        }
+    }
+
+    override fun cancelTimer(timerId: String) {
+        cancelFireIntent(timerRequestCodeFor(timerId))
+    }
+
+    private fun canScheduleExact(): Boolean =
+        android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.S || alarmManager.canScheduleExactAlarms()
+
+    /**
+     * PendingIntent lookup matches on Intent.filterEquals (which includes the action), so the
+     * lookup intent must carry the same action used when scheduling or nothing gets cancelled.
+     */
+    private fun cancelFireIntent(requestCode: Int) {
         val pending = PendingIntent.getBroadcast(
             context,
-            requestCodeFor(alarmId),
-            Intent(context, AlarmReceiver::class.java),
+            requestCode,
+            Intent(context, AlarmReceiver::class.java).apply { action = AlarmReceiver.ACTION_ALARM_FIRED },
             PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
         )
         if (pending != null) {
@@ -58,16 +110,7 @@ class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
     }
 
     override fun cancelSnooze() {
-        val pending = PendingIntent.getBroadcast(
-            context,
-            SNOOZE_REQUEST_CODE,
-            Intent(context, AlarmReceiver::class.java),
-            PendingIntent.FLAG_NO_CREATE or PendingIntent.FLAG_IMMUTABLE
-        )
-        if (pending != null) {
-            alarmManager.cancel(pending)
-            pending.cancel()
-        }
+        cancelFireIntent(SNOOZE_REQUEST_CODE)
     }
 
     override fun rescheduleAll(
@@ -142,5 +185,9 @@ class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
             val masked = alarmId.hashCode() and 0x0FFFFFFF
             return if (masked == 0) 1 else masked
         }
+
+        /** Timers live in a separate request-code space (bit 28 set) so they never collide with alarms. */
+        fun timerRequestCodeFor(timerId: String): Int =
+            (timerId.hashCode() and 0x0FFFFFFF) or 0x10000000
     }
 }

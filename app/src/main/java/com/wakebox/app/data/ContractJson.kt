@@ -5,9 +5,11 @@ import com.wakebox.app.model.Alarm
 import com.wakebox.app.model.AlarmAudioMode
 import com.wakebox.app.model.AlarmEventPayload
 import com.wakebox.app.model.ExposedAlarmSensor
+import com.wakebox.app.model.ExposedTimerSensor
 import com.wakebox.app.model.HealthSnapshot
 import com.wakebox.app.model.RemoteAlarmCommand
 import com.wakebox.app.model.StateSnapshotPayload
+import com.wakebox.app.model.WakeTimer
 import org.json.JSONArray
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -32,6 +34,11 @@ object ContractJson {
     fun exposedAlarmDiscoveryTopic(discoveryPrefix: String, deviceId: String, slug: String): String {
         val prefix = discoveryPrefix.trim().trim('/').ifEmpty { "homeassistant" }
         return "$prefix/sensor/wakebox_$deviceId/alarm_$slug/config"
+    }
+
+    fun exposedTimerDiscoveryTopic(discoveryPrefix: String, deviceId: String, slug: String): String {
+        val prefix = discoveryPrefix.trim().trim('/').ifEmpty { "homeassistant" }
+        return "$prefix/sensor/wakebox_$deviceId/timer_$slug/config"
     }
 
     fun stateTopic(deviceId: String): String =
@@ -69,11 +76,25 @@ object ContractJson {
             })
         }
         put("exposed_alarms", exposedObj)
+        val timersObj = JSONObject()
+        payload.exposedTimers.take(WakeTimer.MAX_EXPOSED_HA_SENSORS).forEach { timer ->
+            timersObj.put(timer.slug, JSONObject().apply {
+                put("ends_at", formatTimestamp(timer.endsAt))
+                put("label", timer.label)
+                put("status", timer.status.wireName)
+                put("duration_s", timer.durationSeconds)
+                put("remaining_s", timer.remainingSeconds ?: JSONObject.NULL)
+                put("ha_enabled", timer.haEnabled)
+                put("audio_mode", timer.audioMode.wireName)
+            })
+        }
+        put("exposed_timers", timersObj)
         put("snooze_until", formatTimestamp(payload.snoozeUntil))
         put("snooze_count", payload.snoozeCount)
         put("active_alarm_id", payload.activeAlarmId ?: JSONObject.NULL)
         put("active_alarm_label", payload.activeAlarmLabel ?: JSONObject.NULL)
         put("active_event_id", payload.activeEventId ?: JSONObject.NULL)
+        put("active_kind", payload.activeKind?.wireName ?: JSONObject.NULL)
         put("audio_source", payload.audioSource.wireName)
         put("updated_at", formatTimestamp(payload.updatedAt))
     }.toString()
@@ -100,6 +121,7 @@ object ContractJson {
         put("schema_version", SCHEMA_VERSION)
         put("event_type", payload.eventType.wireName)
         put("event_id", payload.eventId)
+        put("kind", payload.kind.wireName)
         put("alarm_id", payload.alarmId)
         put("alarm_label", payload.alarmLabel)
         put("ha_enabled", payload.haEnabled)
@@ -309,6 +331,41 @@ object ContractJson {
             put(
                 "json_attributes_template",
                 "{% set a = value_json.get('exposed_alarms', {}).get('${exposed.slug}') or {} %}{{ {'label': a.get('label'), 'enabled': a.get('enabled'), 'ha_enabled': a.get('ha_enabled'), 'audio_mode': a.get('audio_mode'), 'days': a.get('days', [])} | tojson }}"
+            )
+            put("device", buildDeviceJson(uidPrefix, cleanName, deviceModel, appVersion))
+            put("origin", buildOriginJson(appVersion))
+        }.toString()
+    }
+
+    fun encodeExposedTimerDiscovery(
+        deviceId: String,
+        appVersion: String,
+        exposed: ExposedTimerSensor,
+        deviceName: String = "WakeBox",
+        entityPrefix: String = "wakebox",
+        deviceModel: String = "WakeBox Android"
+    ): String {
+        val stateT = stateTopic(deviceId)
+        val uidPrefix = "wakebox_$deviceId"
+        val cleanName = deviceName.trim().ifEmpty { "WakeBox" }
+        val cleanEntityPrefix = normalizeEntityPrefix(entityPrefix)
+        val slug = exposed.slug
+
+        return JSONObject().apply {
+            put("name", "Timer (${exposed.label})")
+            put("default_entity_id", "sensor.${cleanEntityPrefix}_timer_$slug")
+            put("unique_id", "${uidPrefix}_timer_$slug")
+            put("device_class", "timestamp")
+            put("icon", "mdi:timer-outline")
+            put("state_topic", stateT)
+            put(
+                "value_template",
+                "{{ (value_json.get('exposed_timers', {}).get('$slug') or {}).get('ends_at') or none }}"
+            )
+            put("json_attributes_topic", stateT)
+            put(
+                "json_attributes_template",
+                "{% set t = value_json.get('exposed_timers', {}).get('$slug') or {} %}{{ {'label': t.get('label'), 'status': t.get('status'), 'duration_s': t.get('duration_s'), 'remaining_s': t.get('remaining_s'), 'ha_enabled': t.get('ha_enabled'), 'audio_mode': t.get('audio_mode')} | tojson }}"
             )
             put("device", buildDeviceJson(uidPrefix, cleanName, deviceModel, appVersion))
             put("origin", buildOriginJson(appVersion))

@@ -373,7 +373,7 @@ private fun HintText(text: String, color: androidx.compose.ui.graphics.Color) {
     Text(text, color = color, fontSize = 12.sp, modifier = Modifier.padding(bottom = 4.dp))
 }
 
-private fun resolveAudioDisplayName(context: Context, uri: Uri): String {
+internal fun resolveAudioDisplayName(context: Context, uri: Uri): String {
     val queried = runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { cursor ->

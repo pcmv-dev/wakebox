@@ -7,6 +7,12 @@ import com.wakebox.app.model.NetworkType
 import com.wakebox.app.model.PermissionSnapshot
 import com.wakebox.app.model.RingState
 import com.wakebox.app.model.WakeBoxSettings
+import com.wakebox.app.model.WakeTimer
+
+data class TimerUiItem(
+    val timer: WakeTimer,
+    val haSensorEntityId: String? = null
+)
 
 data class AlarmUiItem(
     val alarm: Alarm,
@@ -16,6 +22,8 @@ data class AlarmUiItem(
 
 data class MainUiState(
     val alarms: List<AlarmUiItem> = emptyList(),
+    val timers: List<TimerUiItem> = emptyList(),
+    val exposedTimerSensorCount: Int = 0,
     val nextAlarmText: String? = null,
     val exposedSensorCount: Int = 0,
     val maxExposedSensors: Int = Alarm.MAX_EXPOSED_HA_SENSORS,
@@ -48,6 +56,13 @@ interface WakeBoxActions {
     fun upsertAlarm(alarm: Alarm)
     fun deleteAlarm(alarmId: String)
     fun toggleAlarm(alarmId: String, enabled: Boolean)
+    /** Create (`id = ""`) or edit a timer preset; `startNow` immediately starts the countdown. */
+    fun upsertTimer(timer: WakeTimer, startNow: Boolean = false)
+    fun deleteTimer(timerId: String)
+    fun startTimer(timerId: String)
+    fun pauseTimer(timerId: String)
+    fun resumeTimer(timerId: String)
+    fun cancelTimer(timerId: String)
     fun updateSettings(settings: WakeBoxSettings)
     fun previewRingtone(ringtoneUri: String?, volumePct: Int)
     fun stopPreview()

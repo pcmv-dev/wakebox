@@ -1,9 +1,9 @@
 blueprint:
   name: WakeBox Alarm Handler
   description: >
-    Handles WakeBox Android MQTT alarm lifecycle events (ring, snooze, dismiss).
-    Supports both HA-speaker alarms (with ACK/NACK handshake and automatic phone fallback)
-    and phone-audio alarms that trigger Home Assistant lights/scenes without waiting.
+    Handles WakeBox Android MQTT alarm and timer lifecycle events (ring, snooze, dismiss).
+    Supports both HA-speaker alarms/timers (with ACK/NACK handshake and automatic phone fallback)
+    and phone-audio alarms/timers that trigger Home Assistant lights/scenes without waiting.
   domain: automation
   input:
     device_id:
@@ -104,6 +104,7 @@ conditions:
 actions:
   - variables:
       event_type: "{{ trigger.payload_json.event_type }}"
+      event_kind: "{{ trigger.payload_json.kind | default('alarm') }}"
       event_id: "{{ trigger.payload_json.event_id | default('') }}"
       ha_enabled: "{{ trigger.payload_json.ha_enabled | default(false) | bool }}"
       expects_ack: "{{ trigger.payload_json.expects_ack | default(false) | bool }}"
@@ -149,7 +150,7 @@ actions:
                           payload: "{{ {'schema_version': 1, 'event_id': event_id, 'handled': false, 'reason': 'not_home', 'responder': 'wakebox_blueprint', 'timestamp': now().isoformat()} | tojson }}"
                   - conditions:
                       - condition: template
-                        value_template: "{{ wb_toggle != '' and not is_state(wb_toggle, 'on') }}"
+                        value_template: "{{ event_kind == 'alarm' and wb_toggle != '' and not is_state(wb_toggle, 'on') }}"
                     sequence:
                       - action: mqtt.publish
                         data:
@@ -159,7 +160,7 @@ actions:
                           payload: "{{ {'schema_version': 1, 'event_id': event_id, 'handled': false, 'reason': 'alarm_toggle_off', 'responder': 'wakebox_blueprint', 'timestamp': now().isoformat()} | tojson }}"
                   - conditions:
                       - condition: template
-                        value_template: "{{ wb_workday != '' and not is_state(wb_workday, 'on') }}"
+                        value_template: "{{ event_kind == 'alarm' and wb_workday != '' and not is_state(wb_workday, 'on') }}"
                     sequence:
                       - action: mqtt.publish
                         data:

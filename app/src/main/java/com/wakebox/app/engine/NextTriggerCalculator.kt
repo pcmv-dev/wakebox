@@ -2,6 +2,9 @@ package com.wakebox.app.engine
 
 import com.wakebox.app.model.Alarm
 import com.wakebox.app.model.ExposedAlarmSensor
+import com.wakebox.app.model.ExposedTimerSensor
+import com.wakebox.app.model.TimerStatus
+import com.wakebox.app.model.WakeTimer
 import java.time.DayOfWeek
 import java.time.LocalDate
 import java.time.LocalTime
@@ -65,6 +68,44 @@ object NextTriggerCalculator {
             if (result.size >= Alarm.MAX_EXPOSED_HA_SENSORS) break
         }
         return result
+    }
+
+    fun resolveExposedTimerSensors(timers: List<WakeTimer>, now: ZonedDateTime): List<ExposedTimerSensor> {
+        val seenSlugs = mutableSetOf<String>()
+        val result = mutableListOf<ExposedTimerSensor>()
+        for (timer in timers.sortedBy { it.id }) {
+            if (!timer.exposeHaSensor) continue
+            val slug = timer.sensorSlug() ?: continue
+            if (!seenSlugs.add(slug)) continue
+            val status = timer.status
+            result += ExposedTimerSensor(
+                slug = slug,
+                timerId = timer.id,
+                label = timer.label.trim(),
+                status = status,
+                durationSeconds = timer.durationSeconds,
+                remainingSeconds = if (status == TimerStatus.IDLE) null else timer.remainingSeconds(now),
+                haEnabled = timer.haEnabled,
+                audioMode = timer.audioMode,
+                endsAt = timer.endsAt
+            )
+            if (result.size >= WakeTimer.MAX_EXPOSED_HA_SENSORS) break
+        }
+        return result
+    }
+
+    fun validateExposedTimerSensor(candidate: WakeTimer, existingTimers: List<WakeTimer>): String? {
+        if (!candidate.exposeHaSensor) return null
+        val slug = candidate.sensorSlug()
+            ?: return "Label must contain letters or numbers to expose an HA sensor"
+        val others = existingTimers.filter { it.id != candidate.id && it.exposeHaSensor }
+        if (others.size >= WakeTimer.MAX_EXPOSED_HA_SENSORS) {
+            return "Maximum of ${WakeTimer.MAX_EXPOSED_HA_SENSORS} HA timer sensors reached"
+        }
+        if (others.any { it.sensorSlug() == slug }) {
+            return "Another timer already uses sensor slug '$slug'"
+        }
+        return null
     }
 
     fun validateExposedSensor(candidate: Alarm, existingAlarms: List<Alarm>): String? {

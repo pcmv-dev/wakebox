@@ -12,12 +12,16 @@ import com.wakebox.app.model.AlarmEventPayload
 import com.wakebox.app.model.AlarmEventType
 import com.wakebox.app.model.AudioSource
 import com.wakebox.app.model.ExposedAlarmSensor
+import com.wakebox.app.model.ExposedTimerSensor
 import com.wakebox.app.model.HealthSnapshot
 import com.wakebox.app.model.NetworkType
+import com.wakebox.app.model.RingKind
 import com.wakebox.app.model.RingState
 import com.wakebox.app.model.RuntimeAlarmState
 import com.wakebox.app.model.StateSnapshotPayload
+import com.wakebox.app.model.TimerStatus
 import com.wakebox.app.model.WakeBoxSettings
+import com.wakebox.app.model.WakeTimer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -60,6 +64,76 @@ class AlarmCoordinator(
     val alarms: StateFlow<List<Alarm>> = repository.alarms
     val settings: StateFlow<WakeBoxSettings> = repository.settings
     val runtimeState: StateFlow<RuntimeAlarmState> = repository.runtimeState
+    val timers: StateFlow<List<WakeTimer>> = repository.timers
+
+    // ---- Timers -------------------------------------------------------------------------
+
+    suspend fun upsertTimer(timer: WakeTimer) {
+        val current = repository.timers.value.toMutableList()
+        val clamped = timer.copy(
+            durationSeconds = timer.durationSeconds.coerceIn(WakeTimer.MIN_DURATION_SECONDS, WakeTimer.MAX_DURATION_SECONDS)
+        )
+        val validated = if (NextTriggerCalculator.validateExposedTimerSensor(clamped, current) != null) {
+            clamped.copy(exposeHaSensor = false)
+        } else {
+            clamped
+        }
+        val idx = current.indexOfFirst { it.id == validated.id }
+        if (idx >= 0) {
+            // Editing never silently changes a running/paused countdown.
+            val existing = current[idx]
+            current[idx] = validated.copy(
+                endsAt = existing.endsAt,
+                pausedRemainingSeconds = existing.pausedRemainingSeconds
+            )
+        } else {
+            current.add(validated)
+        }
+        saveTimers(current)
+    }
+
+    suspend fun deleteTimer(timerId: String) {
+        scheduler.cancelTimer(timerId)
+        saveTimers(repository.timers.value.filterNot { it.id == timerId })
+    }
+
+    suspend fun startTimer(timerId: String) {
+        val now = ZonedDateTime.now(clock)
+        updateTimer(timerId) { it.copy(endsAt = now.plusSeconds(it.durationSeconds), pausedRemainingSeconds = null) }
+    }
+
+    suspend fun pauseTimer(timerId: String) {
+        val now = ZonedDateTime.now(clock)
+        updateTimer(timerId) { t ->
+            if (t.status != TimerStatus.RUNNING) t
+            else t.copy(endsAt = null, pausedRemainingSeconds = t.remainingSeconds(now).coerceAtLeast(1L))
+        }
+    }
+
+    suspend fun resumeTimer(timerId: String) {
+        val now = ZonedDateTime.now(clock)
+        updateTimer(timerId) { t ->
+            val remaining = t.pausedRemainingSeconds ?: return@updateTimer t
+            t.copy(endsAt = now.plusSeconds(remaining), pausedRemainingSeconds = null)
+        }
+    }
+
+    /** Stops a running/paused timer and resets it to its full duration. */
+    suspend fun cancelTimer(timerId: String) {
+        scheduler.cancelTimer(timerId)
+        updateTimer(timerId) { it.copy(endsAt = null, pausedRemainingSeconds = null) }
+    }
+
+    private suspend fun updateTimer(timerId: String, transform: (WakeTimer) -> WakeTimer) {
+        val current = repository.timers.value
+        if (current.none { it.id == timerId }) return
+        saveTimers(current.map { if (it.id == timerId) transform(it) else it })
+    }
+
+    private suspend fun saveTimers(timers: List<WakeTimer>) {
+        repository.saveTimers(timers)
+        syncAlarmsAndPublish()
+    }
 
     suspend fun saveAlarms(alarms: List<Alarm>) {
         repository.saveAlarms(alarms)
@@ -96,7 +170,11 @@ class AlarmCoordinator(
         syncAlarmsAndPublish()
     }
 
-    private fun computeDiscoveryHash(settings: WakeBoxSettings, exposedAlarms: List<ExposedAlarmSensor>): String {
+    private fun computeDiscoveryHash(
+        settings: WakeBoxSettings,
+        exposedAlarms: List<ExposedAlarmSensor>,
+        exposedTimers: List<ExposedTimerSensor>
+    ): String {
         val deviceId = settings.normalizedDeviceId()
         val entityPrefix = settings.normalizedEntityPrefix()
         val parts = buildString {
@@ -120,6 +198,18 @@ class AlarmCoordinator(
                     )
                 )
             }
+            exposedTimers.sortedBy { it.slug }.forEach { exposed ->
+                append('\n')
+                append(
+                    ContractJson.encodeExposedTimerDiscovery(
+                        deviceId = deviceId,
+                        appVersion = BuildConfig.VERSION_NAME,
+                        exposed = exposed,
+                        deviceName = settings.deviceName,
+                        entityPrefix = entityPrefix
+                    )
+                )
+            }
         }
         return ContractJson.discoveryFingerprint(parts)
     }
@@ -127,21 +217,32 @@ class AlarmCoordinator(
     private suspend fun ensureDiscoveryUpToDate(
         settings: WakeBoxSettings,
         exposedAlarms: List<ExposedAlarmSensor>,
+        exposedTimers: List<ExposedTimerSensor>,
         force: Boolean = false
     ): Pair<Boolean, Result<Unit>?> {
-        val hash = computeDiscoveryHash(settings, exposedAlarms)
+        val hash = computeDiscoveryHash(settings, exposedAlarms, exposedTimers)
         val runtime = repository.runtimeState.value
         val currentSlugs = exposedAlarms.map { it.slug }.toSet()
         val removedSlugs = (runtime.publishedExposedSlugs - currentSlugs).sorted()
-        if (!force && hash == runtime.lastPublishedDiscoveryHash && removedSlugs.isEmpty()) {
+        val currentTimerSlugs = exposedTimers.map { it.slug }.toSet()
+        val removedTimerSlugs = (runtime.publishedTimerSlugs - currentTimerSlugs).sorted()
+        if (!force && hash == runtime.lastPublishedDiscoveryHash && removedSlugs.isEmpty() && removedTimerSlugs.isEmpty()) {
             return false to null
         }
-        val res = haBridge.publishDiscovery(settings, BuildConfig.VERSION_NAME, exposedAlarms, removedSlugs)
+        val res = haBridge.publishDiscovery(
+            settings,
+            BuildConfig.VERSION_NAME,
+            exposedAlarms,
+            removedSlugs,
+            exposedTimers,
+            removedTimerSlugs
+        )
         if (res.isSuccess) {
             repository.updateRuntimeState(
                 repository.runtimeState.value.copy(
                     lastPublishedDiscoveryHash = hash,
-                    publishedExposedSlugs = currentSlugs
+                    publishedExposedSlugs = currentSlugs,
+                    publishedTimerSlugs = currentTimerSlugs
                 )
             )
         }
@@ -218,13 +319,14 @@ class AlarmCoordinator(
     suspend fun syncAlarmsAndPublish(): Result<Unit> {
         val now = ZonedDateTime.now(clock)
         scheduler.rescheduleAll(repository.alarms.value, repository.runtimeState.value, now)
+        scheduler.rescheduleTimers(repository.timers.value)
         val curSettings = repository.settings.value
         if (curSettings.brokerHost.isBlank()) {
             _lastSyncStatus.value = "Local only (MQTT broker not configured)"
             return Result.success(Unit)
         }
         val statePayload = buildStateSnapshot(now)
-        val (_, discoveryRes) = ensureDiscoveryUpToDate(curSettings, statePayload.exposedAlarms)
+        val (_, discoveryRes) = ensureDiscoveryUpToDate(curSettings, statePayload.exposedAlarms, statePayload.exposedTimers)
         val result = haBridge.publishState(curSettings, statePayload)
         _lastSyncStatus.value = when {
             discoveryRes != null && discoveryRes.isFailure ->
@@ -239,7 +341,8 @@ class AlarmCoordinator(
         val curSettings = repository.settings.value
         val now = ZonedDateTime.now(clock)
         val exposed = NextTriggerCalculator.resolveExposedAlarmSensors(repository.alarms.value, now)
-        val (_, res) = ensureDiscoveryUpToDate(curSettings, exposed, force = true)
+        val exposedTimers = NextTriggerCalculator.resolveExposedTimerSensors(repository.timers.value, now)
+        val (_, res) = ensureDiscoveryUpToDate(curSettings, exposed, exposedTimers, force = true)
         val finalRes = res ?: Result.success(Unit)
         if (finalRes.isSuccess && curSettings.brokerHost.isNotBlank()) {
             haBridge.publishState(curSettings, buildStateSnapshot(now))
@@ -260,6 +363,7 @@ class AlarmCoordinator(
         val (attemptedDiscovery, discoveryRes) = ensureDiscoveryUpToDate(
             curSettings,
             summary.exposedAlarms,
+            NextTriggerCalculator.resolveExposedTimerSensors(repository.timers.value, now),
             force = includeDiscovery
         )
         if (attemptedDiscovery && discoveryRes?.isSuccess == true && curSettings.brokerHost.isNotBlank()) {
@@ -281,12 +385,38 @@ class AlarmCoordinator(
     suspend fun onAlarmFired(alarmId: String, isSnooze: Boolean, scheduledAtMillis: Long) {
         val now = ZonedDateTime.now(clock)
         val curSettings = repository.settings.value
-        val storedAlarm = repository.alarms.value.firstOrNull { it.id == alarmId }
+        val kind = RingKind.forId(alarmId)
+        val storedTimer = if (kind == RingKind.TIMER) repository.timers.value.firstOrNull { it.id == alarmId } else null
+        if (storedTimer != null && !isSnooze && storedTimer.status != TimerStatus.IDLE) {
+            // The countdown is done: reset to idle so its HA sensor flips to unknown and the
+            // card shows the full duration again, ready for the next nap.
+            repository.saveTimers(
+                repository.timers.value.map {
+                    if (it.id == storedTimer.id) it.copy(endsAt = null, pausedRemainingSeconds = null) else it
+                }
+            )
+        }
+        // Timers ring through the exact same pipeline as alarms, so project them onto an Alarm.
+        val storedAlarm = storedTimer?.let { t ->
+            Alarm(
+                id = t.id,
+                hour = now.hour,
+                minute = now.minute,
+                label = t.label,
+                enabled = true,
+                haEnabled = t.haEnabled,
+                audioMode = t.audioMode,
+                ringtoneUri = t.ringtoneUri,
+                ringtoneTitle = t.ringtoneTitle,
+                snoozeMinutes = t.snoozeMinutes,
+                escalationMinutes = t.escalationMinutes
+            )
+        } ?: repository.alarms.value.firstOrNull { it.id == alarmId }
             ?: Alarm(
                 id = alarmId,
                 hour = now.hour,
                 minute = now.minute,
-                label = "Alarm",
+                label = if (kind == RingKind.TIMER) "Timer" else "Alarm",
                 enabled = true,
                 haEnabled = false,
                 audioMode = AlarmAudioMode.PHONE_LOCAL,
@@ -309,12 +439,14 @@ class AlarmCoordinator(
             )
         }
         scheduler.rescheduleAll(repository.alarms.value, repository.runtimeState.value, now)
+        scheduler.rescheduleTimers(repository.timers.value)
 
         val network = healthChecker.networkType()
         val canUseMqtt = canReachMqtt(curSettings, network)
         val mode = storedAlarm.audioMode
 
         val initialSession = ActiveRingingSession(
+            kind = kind,
             alarmId = storedAlarm.id,
             alarmLabel = storedAlarm.label,
             haEnabled = storedAlarm.haEnabled,
@@ -671,11 +803,13 @@ class AlarmCoordinator(
             nextAlarmLabel = summary.nextAlarmEntity?.label,
             nextAlarmHaEnabled = summary.nextAlarmEntity?.haEnabled,
             exposedAlarms = summary.exposedAlarms,
+            exposedTimers = NextTriggerCalculator.resolveExposedTimerSensors(repository.timers.value, now),
             snoozeUntil = if (session == null) runtime.snoozeUntil?.takeIf { it.isAfter(now) } else null,
             snoozeCount = session?.snoozeCount ?: runtime.snoozeCount,
             activeAlarmId = session?.alarmId,
             activeAlarmLabel = session?.alarmLabel,
             activeEventId = session?.eventId,
+            activeKind = session?.kind,
             audioSource = session?.audioSource ?: AudioSource.NONE,
             updatedAt = now
         )
@@ -699,7 +833,8 @@ class AlarmCoordinator(
         snoozeUntil = snoozeUntil,
         snoozeCount = session.snoozeCount,
         reason = reason,
-        mediaUrl = mediaUrl
+        mediaUrl = mediaUrl,
+        kind = session.kind
     )
 
     private fun generateEventId(now: ZonedDateTime): String {

@@ -2,6 +2,7 @@ package com.wakebox.app.bridge
 
 import com.wakebox.app.model.AlarmEventPayload
 import com.wakebox.app.model.ExposedAlarmSensor
+import com.wakebox.app.model.ExposedTimerSensor
 import com.wakebox.app.model.HealthSnapshot
 import com.wakebox.app.model.RemoteAlarmCommand
 import com.wakebox.app.model.StateSnapshotPayload
@@ -23,7 +24,9 @@ interface HaBridge {
         settings: WakeBoxSettings,
         appVersion: String,
         exposedAlarms: List<ExposedAlarmSensor> = emptyList(),
-        removedExposedSlugs: List<String> = emptyList()
+        removedExposedSlugs: List<String> = emptyList(),
+        exposedTimers: List<ExposedTimerSensor> = emptyList(),
+        removedTimerSlugs: List<String> = emptyList()
     ): Result<Unit>
     suspend fun publishState(settings: WakeBoxSettings, state: StateSnapshotPayload): Result<Unit>
     suspend fun publishHealth(settings: WakeBoxSettings, health: HealthSnapshot): Result<Unit>

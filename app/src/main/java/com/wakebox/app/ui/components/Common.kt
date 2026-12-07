@@ -296,6 +296,21 @@ fun BackTitleBar(title: String, onBack: () -> Unit) {
     }
 }
 
+/** Simple stopwatch glyph (material-icons-extended is not a dependency). */
+@Composable
+fun TimerGlyph(modifier: Modifier = Modifier, color: Color = Wb.Text, size: Dp = 24.dp) {
+    Canvas(modifier = modifier.size(size)) {
+        val w = this.size.minDimension
+        val stroke = w * 0.09f
+        val center = Offset(w / 2f, w * 0.57f)
+        val r = w * 0.34f
+        drawCircle(color = color, radius = r, center = center, style = Stroke(width = stroke))
+        drawLine(color, center, Offset(center.x + r * 0.45f, center.y - r * 0.45f), stroke, StrokeCap.Round)
+        drawLine(color, Offset(w * 0.40f, w * 0.10f), Offset(w * 0.60f, w * 0.10f), stroke, StrokeCap.Round)
+        drawLine(color, Offset(w * 0.50f, w * 0.10f), Offset(w * 0.50f, center.y - r), stroke, StrokeCap.Round)
+    }
+}
+
 /** Simple alarm-clock glyph (material-icons-extended is not a dependency). */
 @Composable
 fun AlarmGlyph(modifier: Modifier = Modifier, color: Color = Wb.Text, size: Dp = 24.dp) {

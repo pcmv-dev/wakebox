@@ -25,6 +25,8 @@ This document defines the locked boundary between the **WakeBox Kotlin backend**
 | Field | Type | Description |
 | :--- | :--- | :--- |
 | `alarms` | `List<AlarmUiItem>` | Sorted list of alarms + computed `nextTriggerText` (`EEE h:mm a` or `EEE HH:mm`) + `haSensorEntityId` (`sensor.<prefix>_next_alarm_<slug>` when `exposeHaSensor == true`, else `null`). Each `Alarm` carries `haEnabled` (independent HA trigger flag), `exposeHaSensor` (opt-in per-alarm sensor, capped at 5), `audioMode` (`HA_REMOTE_WITH_FALLBACK`, `PHONE_LOCAL`, `SILENT_VIBRATE_ONLY`), `ringtoneUri` (`null` = bundled/system default, `""` = silent, or content URI), and `ringtoneTitle`. |
+| `timers` | `List<TimerUiItem>` | Reusable countdown timer presets (`WakeTimer` + optional `haSensorEntityId`: `sensor.<prefix>_timer_<slug>`). |
+| `exposedTimerSensorCount` | `Int` | Count of timers currently exposed as dedicated HA sensors (`0..5`). |
 | `nextAlarmText` | `String?` | Soonest enabled alarm of any type. |
 | `exposedSensorCount` | `Int` | Count of alarms currently exposed as dedicated HA sensors (`0..5`). |
 | `maxExposedSensors` | `Int` | Maximum per-alarm HA sensors allowed (`5`). |
@@ -56,6 +58,9 @@ This document defines the locked boundary between the **WakeBox Kotlin backend**
 - `upsertAlarm(alarm: Alarm)` — Create or update an alarm (pass `id = ""` for new alarms) and immediately reschedule + sync `state` to HA. `haEnabled` is independent of `audioMode` (e.g., users can run `PHONE_LOCAL` + `haEnabled = true`), though `HA_REMOTE_WITH_FALLBACK` implies `haEnabled = true`.
 - `deleteAlarm(alarmId: String)` — Cancel pending `AlarmManager` intent, remove alarm, and sync `state`.
 - `toggleAlarm(alarmId: String, enabled: Boolean)` — Enable/disable alarm and sync `state`.
+- `upsertTimer(timer: WakeTimer, startNow: Boolean = false)` — Create or update a timer preset (pass `id = ""` for new timers), optionally starting it immediately, and sync `state`.
+- `deleteTimer(timerId: String)` — Cancel pending `AlarmManager` intent, remove timer, and sync `state`.
+- `startTimer(timerId: String)` / `pauseTimer(timerId: String)` / `resumeTimer(timerId: String)` / `cancelTimer(timerId: String)` — Control countdown state and sync `state`.
 - `updateSettings(settings: WakeBoxSettings)` — Persist MQTT/clock/volume/timing/button settings in Direct Boot storage and sync `state`.
 - `previewRingtone(ringtoneUri: String?, volumePct: Int)` — Play a one-shot preview of the selected ringtone (or bundled default if `null`) at `volumePct`.
 - `stopPreview()` — Stop any active ringtone preview and restore the system alarm volume.

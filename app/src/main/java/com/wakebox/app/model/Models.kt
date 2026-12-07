@@ -50,6 +50,77 @@ data class Alarm(
     }
 }
 
+enum class TimerStatus(val wireName: String) {
+    IDLE("idle"),
+    RUNNING("running"),
+    PAUSED("paused")
+}
+
+/**
+ * A reusable countdown preset (e.g. "Nap Time" for 2 h). While running, [endsAt] holds the
+ * absolute fire time so it survives reboots; while paused, [pausedRemainingSeconds] holds the
+ * remaining countdown. When it fires it rings through the same pipeline as alarms.
+ */
+data class WakeTimer(
+    val id: String,
+    val label: String = "Timer",
+    val durationSeconds: Long = 30 * 60L,
+    val endsAt: ZonedDateTime? = null,
+    val pausedRemainingSeconds: Long? = null,
+    val haEnabled: Boolean = true,
+    val exposeHaSensor: Boolean = false,
+    val audioMode: AlarmAudioMode = if (haEnabled) AlarmAudioMode.HA_REMOTE_WITH_FALLBACK else AlarmAudioMode.PHONE_LOCAL,
+    val ringtoneUri: String? = null,
+    val ringtoneTitle: String = "Default Alarm",
+    val snoozeMinutes: Int = 5,
+    val escalationMinutes: Int = 3
+) {
+    val status: TimerStatus
+        get() = when {
+            endsAt != null -> TimerStatus.RUNNING
+            pausedRemainingSeconds != null -> TimerStatus.PAUSED
+            else -> TimerStatus.IDLE
+        }
+
+    /** Remaining seconds at [now] (full duration when idle). */
+    fun remainingSeconds(now: ZonedDateTime): Long = when {
+        endsAt != null -> maxOf(0L, java.time.Duration.between(now, endsAt).seconds)
+        pausedRemainingSeconds != null -> pausedRemainingSeconds
+        else -> durationSeconds
+    }
+
+    fun sensorSlug(): String? = Alarm.sensorSlugFor(label)
+
+    companion object {
+        const val MAX_EXPOSED_HA_SENSORS = 5
+        const val MIN_DURATION_SECONDS = 60L
+        const val MAX_DURATION_SECONDS = 24 * 3600L - 60L
+        const val ID_PREFIX = "timer_"
+    }
+}
+
+data class ExposedTimerSensor(
+    val slug: String,
+    val timerId: String,
+    val label: String,
+    val status: TimerStatus,
+    val durationSeconds: Long,
+    val remainingSeconds: Long?,
+    val haEnabled: Boolean,
+    val audioMode: AlarmAudioMode,
+    val endsAt: ZonedDateTime?
+)
+
+/** What triggered a ring cycle. Sent as `kind` on events and `active_kind` on state. */
+enum class RingKind(val wireName: String) {
+    ALARM("alarm"),
+    TIMER("timer");
+
+    companion object {
+        fun forId(id: String): RingKind = if (id.startsWith(WakeTimer.ID_PREFIX)) TIMER else ALARM
+    }
+}
+
 data class ExposedAlarmSensor(
     val slug: String,
     val alarmId: String,
@@ -191,7 +262,8 @@ data class AlarmEventPayload(
     val snoozeUntil: ZonedDateTime?,
     val snoozeCount: Int,
     val reason: String? = null,
-    val mediaUrl: String? = null
+    val mediaUrl: String? = null,
+    val kind: RingKind = RingKind.ALARM
 )
 
 data class AckPayload(
@@ -221,11 +293,13 @@ data class StateSnapshotPayload(
     val nextAlarmLabel: String?,
     val nextAlarmHaEnabled: Boolean?,
     val exposedAlarms: List<ExposedAlarmSensor> = emptyList(),
+    val exposedTimers: List<ExposedTimerSensor> = emptyList(),
     val snoozeUntil: ZonedDateTime?,
     val snoozeCount: Int,
     val activeAlarmId: String?,
     val activeAlarmLabel: String?,
     val activeEventId: String?,
+    val activeKind: RingKind? = null,
     val audioSource: AudioSource,
     val updatedAt: ZonedDateTime
 )
@@ -244,7 +318,8 @@ data class ActiveRingingSession(
     val snoozeMinutes: Int,
     val escalationMinutes: Int,
     val snoozeCount: Int,
-    val handshakeNote: String? = null
+    val handshakeNote: String? = null,
+    val kind: RingKind = RingKind.ALARM
 )
 
 data class RuntimeAlarmState(
@@ -252,5 +327,6 @@ data class RuntimeAlarmState(
     val snoozeUntil: ZonedDateTime? = null,
     val snoozeCount: Int = 0,
     val lastPublishedDiscoveryHash: String? = null,
-    val publishedExposedSlugs: Set<String> = emptySet()
+    val publishedExposedSlugs: Set<String> = emptySet(),
+    val publishedTimerSlugs: Set<String> = emptySet()
 )

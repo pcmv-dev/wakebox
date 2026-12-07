@@ -9,6 +9,7 @@ import com.wakebox.app.model.Alarm
 import com.wakebox.app.model.HardwareButtonAction
 import com.wakebox.app.model.RingState
 import com.wakebox.app.model.WakeBoxSettings
+import com.wakebox.app.model.WakeTimer
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -35,9 +36,10 @@ class WakeBoxViewModel(application: Application) : AndroidViewModel(application)
         coordinator.alarms,
         coordinator.settings,
         coordinator.runtimeState,
-        coordinator.activeSession
-    ) { alarms, settings, runtime, session ->
-        Quad(alarms, settings, runtime, session)
+        coordinator.activeSession,
+        coordinator.timers
+    ) { alarms, settings, runtime, session, timers ->
+        Quad(alarms, settings, runtime, session, timers)
     }
 
     private val statusDataFlow = combine(
@@ -75,6 +77,11 @@ class WakeBoxViewModel(application: Application) : AndroidViewModel(application)
 
         MainUiState(
             alarms = items,
+            timers = base.timers.map { timer ->
+                val slug = if (timer.exposeHaSensor) timer.sensorSlug() else null
+                TimerUiItem(timer = timer, haSensorEntityId = slug?.let { "sensor.${entityPrefix}_timer_$it" })
+            },
+            exposedTimerSensorCount = base.timers.count { it.exposeHaSensor },
             nextAlarmText = summary.nextAlarm?.let { formatter.format(it) },
             exposedSensorCount = summary.exposedAlarms.size,
             maxExposedSensors = Alarm.MAX_EXPOSED_HA_SENSORS,
@@ -144,6 +151,38 @@ class WakeBoxViewModel(application: Application) : AndroidViewModel(application)
         viewModelScope.launch {
             coordinator.toggleAlarm(alarmId, enabled)
         }
+    }
+
+    override fun upsertTimer(timer: WakeTimer, startNow: Boolean) {
+        viewModelScope.launch {
+            val normalized = if (timer.id.isBlank()) {
+                timer.copy(id = "${WakeTimer.ID_PREFIX}${UUID.randomUUID().toString().take(8)}")
+            } else {
+                timer
+            }
+            coordinator.upsertTimer(normalized)
+            if (startNow) coordinator.startTimer(normalized.id)
+        }
+    }
+
+    override fun deleteTimer(timerId: String) {
+        viewModelScope.launch { coordinator.deleteTimer(timerId) }
+    }
+
+    override fun startTimer(timerId: String) {
+        viewModelScope.launch { coordinator.startTimer(timerId) }
+    }
+
+    override fun pauseTimer(timerId: String) {
+        viewModelScope.launch { coordinator.pauseTimer(timerId) }
+    }
+
+    override fun resumeTimer(timerId: String) {
+        viewModelScope.launch { coordinator.resumeTimer(timerId) }
+    }
+
+    override fun cancelTimer(timerId: String) {
+        viewModelScope.launch { coordinator.cancelTimer(timerId) }
     }
 
     override fun updateSettings(settings: WakeBoxSettings) {
@@ -224,7 +263,8 @@ class WakeBoxViewModel(application: Application) : AndroidViewModel(application)
         val alarms: List<Alarm>,
         val settings: WakeBoxSettings,
         val runtime: com.wakebox.app.model.RuntimeAlarmState,
-        val session: com.wakebox.app.model.ActiveRingingSession?
+        val session: com.wakebox.app.model.ActiveRingingSession?,
+        val timers: List<WakeTimer>
     )
 
     private data class StatusQuad(

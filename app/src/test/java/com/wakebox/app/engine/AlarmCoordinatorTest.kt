@@ -9,14 +9,18 @@ import com.wakebox.app.model.AlarmEventPayload
 import com.wakebox.app.model.AlarmEventType
 import com.wakebox.app.model.AudioSource
 import com.wakebox.app.model.ExposedAlarmSensor
+import com.wakebox.app.model.ExposedTimerSensor
 import com.wakebox.app.model.HealthSnapshot
 import com.wakebox.app.model.NetworkType
 import com.wakebox.app.model.PermissionSnapshot
 import com.wakebox.app.model.RemoteAlarmCommand
+import com.wakebox.app.model.RingKind
 import com.wakebox.app.model.RingState
 import com.wakebox.app.model.RuntimeAlarmState
 import com.wakebox.app.model.StateSnapshotPayload
+import com.wakebox.app.model.TimerStatus
 import com.wakebox.app.model.WakeBoxSettings
+import com.wakebox.app.model.WakeTimer
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -390,10 +394,110 @@ class AlarmCoordinatorTest {
         coordinator.dismiss()
     }
 
+    @Test
+    fun `timer start pause resume fire and dismiss lifecycle works end to end`() = runTest {
+        val napTimer = WakeTimer(
+            id = "timer_nap",
+            label = "Nap Time",
+            durationSeconds = 2 * 3600L,
+            haEnabled = true,
+            exposeHaSensor = true,
+            audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
+            snoozeMinutes = 5,
+            escalationMinutes = 3
+        )
+        val repo = FakeRepo(emptyList(), configuredSettings, initialTimers = listOf(napTimer))
+        val scheduler = FakeScheduler()
+        val audio = FakeAudioController()
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        val coordinator = AlarmCoordinator(
+            repo, scheduler, audio, bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        coordinator.startTimer("timer_nap")
+        runCurrent()
+        val started = repo.timers.value.first()
+        assertEquals(TimerStatus.RUNNING, started.status)
+        assertEquals(ZonedDateTime.ofInstant(fixedInstant, zone).plusHours(2), started.endsAt)
+        assertEquals(started.endsAt, scheduler.scheduledTimers["timer_nap"])
+
+        coordinator.pauseTimer("timer_nap")
+        runCurrent()
+        val paused = repo.timers.value.first()
+        assertEquals(TimerStatus.PAUSED, paused.status)
+        assertEquals(2 * 3600L, paused.pausedRemainingSeconds)
+        assertNull(scheduler.scheduledTimers["timer_nap"])
+
+        coordinator.resumeTimer("timer_nap")
+        runCurrent()
+        assertEquals(TimerStatus.RUNNING, repo.timers.value.first().status)
+        assertNotNull(scheduler.scheduledTimers["timer_nap"])
+
+        // Timer fires: resets to idle, rings through HA handshake, then escalates & dismisses.
+        coordinator.onAlarmFired("timer_nap", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+
+        val afterFire = repo.timers.value.first()
+        assertEquals(TimerStatus.IDLE, afterFire.status)
+        assertNull(afterFire.endsAt)
+
+        val session = coordinator.activeSession.value
+        assertNotNull(session)
+        assertEquals(RingKind.TIMER, session?.kind)
+        assertEquals("Nap Time", session?.alarmLabel)
+        assertEquals(AudioSource.HA_REMOTE, session?.audioSource)
+        assertEquals(RingKind.TIMER, bridge.publishedEvents.first().kind)
+        assertEquals(RingKind.TIMER, bridge.lastPublishedState?.activeKind)
+
+        advanceTimeBy(3 * 60_000L + 100L)
+        runCurrent()
+        assertEquals(RingState.ESCALATING, coordinator.activeSession.value?.ringState)
+        assertTrue(audio.isPlaying())
+
+        coordinator.dismiss("user_swipe")
+        runCurrent()
+        assertNull(coordinator.activeSession.value)
+        assertFalse(audio.isPlaying())
+    }
+
+    @Test
+    fun `exposed timer HA sensors publish discovery, clean up on rename or delete, and enforce max 5`() = runTest {
+        val timers = (1..6).map { idx ->
+            WakeTimer(
+                id = "timer_$idx",
+                label = "Timer $idx",
+                durationSeconds = idx * 600L,
+                exposeHaSensor = true
+            )
+        }
+        val repo = FakeRepo(emptyList(), configuredSettings)
+        val bridge = FakeHaBridge(HandshakeResult.Acked("speaker_playing"))
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge, FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        timers.forEach { coordinator.upsertTimer(it) }
+        runCurrent()
+
+        assertEquals(5, repo.timers.value.count { it.exposeHaSensor })
+        assertFalse(repo.timers.value.last().exposeHaSensor)
+        assertEquals(listOf("timer_1", "timer_2", "timer_3", "timer_4", "timer_5"), bridge.lastExposedTimerSlugs)
+
+        coordinator.upsertTimer(repo.timers.value.first().copy(label = "Nap Time"))
+        runCurrent()
+        assertTrue("timer_1" in bridge.lastRemovedTimerSlugs)
+        assertTrue("nap_time" in bridge.lastExposedTimerSlugs)
+
+        coordinator.deleteTimer("timer_2")
+        runCurrent()
+        assertTrue("timer_2" in bridge.lastRemovedTimerSlugs)
+    }
+
     private class FakeRepo(
         initialAlarms: List<Alarm>,
         initialSettings: WakeBoxSettings = WakeBoxSettings(),
-        initialRuntimeState: RuntimeAlarmState = RuntimeAlarmState()
+        initialRuntimeState: RuntimeAlarmState = RuntimeAlarmState(),
+        initialTimers: List<WakeTimer> = emptyList()
     ) : WakeBoxRepository {
         private val _alarms = MutableStateFlow(initialAlarms)
         override val alarms: StateFlow<List<Alarm>> = _alarms
@@ -404,8 +508,15 @@ class AlarmCoordinatorTest {
         private val _runtime = MutableStateFlow(initialRuntimeState)
         override val runtimeState: StateFlow<RuntimeAlarmState> = _runtime
 
+        private val _timers = MutableStateFlow(initialTimers)
+        override val timers: StateFlow<List<WakeTimer>> = _timers
+
         override suspend fun saveAlarms(alarms: List<Alarm>) {
             _alarms.value = alarms
+        }
+
+        override suspend fun saveTimers(timers: List<WakeTimer>) {
+            _timers.value = timers
         }
 
         override suspend fun updateSettings(settings: WakeBoxSettings) {
@@ -419,6 +530,7 @@ class AlarmCoordinatorTest {
 
     private class FakeScheduler : AlarmScheduler {
         var snoozeScheduledAt: ZonedDateTime? = null
+        val scheduledTimers = mutableMapOf<String, ZonedDateTime>()
         override fun scheduleAlarm(alarm: Alarm, triggerAt: ZonedDateTime) = Unit
         override fun cancelAlarm(alarmId: String) = Unit
         override fun scheduleSnooze(alarmId: String, triggerAt: ZonedDateTime) {
@@ -426,6 +538,12 @@ class AlarmCoordinatorTest {
         }
         override fun cancelSnooze() {
             snoozeScheduledAt = null
+        }
+        override fun scheduleTimer(timerId: String, triggerAt: ZonedDateTime) {
+            scheduledTimers[timerId] = triggerAt
+        }
+        override fun cancelTimer(timerId: String) {
+            scheduledTimers.remove(timerId)
         }
         override fun rescheduleAll(alarms: List<Alarm>, runtimeState: RuntimeAlarmState, now: ZonedDateTime): Int =
             alarms.count { it.enabled }
@@ -479,6 +597,8 @@ class AlarmCoordinatorTest {
         var discoveryResult: Result<Unit> = Result.success(Unit)
         var lastExposedSlugs: List<String> = emptyList()
         var lastRemovedSlugs: List<String> = emptyList()
+        var lastExposedTimerSlugs: List<String> = emptyList()
+        var lastRemovedTimerSlugs: List<String> = emptyList()
         var lastPublishedState: StateSnapshotPayload? = null
         val publishedEvents = mutableListOf<AlarmEventPayload>()
         val pendingCommands = mutableListOf<RemoteAlarmCommand>()
@@ -487,11 +607,15 @@ class AlarmCoordinatorTest {
             settings: WakeBoxSettings,
             appVersion: String,
             exposedAlarms: List<ExposedAlarmSensor>,
-            removedExposedSlugs: List<String>
+            removedExposedSlugs: List<String>,
+            exposedTimers: List<ExposedTimerSensor>,
+            removedTimerSlugs: List<String>
         ): Result<Unit> {
             discoveryPublishCount++
             lastExposedSlugs = exposedAlarms.map { it.slug }
             lastRemovedSlugs = removedExposedSlugs
+            lastExposedTimerSlugs = exposedTimers.map { it.slug }
+            lastRemovedTimerSlugs = removedTimerSlugs
             return discoveryResult
         }
 

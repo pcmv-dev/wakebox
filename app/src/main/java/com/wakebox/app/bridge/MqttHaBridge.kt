@@ -6,10 +6,12 @@ import com.wakebox.app.model.AckPayload
 import com.wakebox.app.model.Alarm
 import com.wakebox.app.model.AlarmEventPayload
 import com.wakebox.app.model.ExposedAlarmSensor
+import com.wakebox.app.model.ExposedTimerSensor
 import com.wakebox.app.model.HealthSnapshot
 import com.wakebox.app.model.RemoteAlarmCommand
 import com.wakebox.app.model.StateSnapshotPayload
 import com.wakebox.app.model.WakeBoxSettings
+import com.wakebox.app.model.WakeTimer
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -29,7 +31,9 @@ class MqttHaBridge : HaBridge {
         settings: WakeBoxSettings,
         appVersion: String,
         exposedAlarms: List<ExposedAlarmSensor>,
-        removedExposedSlugs: List<String>
+        removedExposedSlugs: List<String>,
+        exposedTimers: List<ExposedTimerSensor>,
+        removedTimerSlugs: List<String>
     ): Result<Unit> =
         withContext(Dispatchers.IO) {
             if (settings.brokerHost.isBlank()) {
@@ -64,6 +68,22 @@ class MqttHaBridge : HaBridge {
                     }
                     removedExposedSlugs.forEach { oldSlug ->
                         val removeTopic = ContractJson.exposedAlarmDiscoveryTopic(discoveryPrefix, deviceId, oldSlug)
+                        publishMessage(client, removeTopic, "", retained = true)
+                    }
+                    exposedTimers.take(WakeTimer.MAX_EXPOSED_HA_SENSORS).forEach { exposed ->
+                        val sensorTopic = ContractJson.exposedTimerDiscoveryTopic(discoveryPrefix, deviceId, exposed.slug)
+                        val sensorPayload = ContractJson.encodeExposedTimerDiscovery(
+                            deviceId = deviceId,
+                            appVersion = appVersion,
+                            exposed = exposed,
+                            deviceName = settings.deviceName,
+                            entityPrefix = entityPrefix,
+                            deviceModel = deviceModel
+                        )
+                        publishMessage(client, sensorTopic, sensorPayload, retained = true)
+                    }
+                    removedTimerSlugs.forEach { oldSlug ->
+                        val removeTopic = ContractJson.exposedTimerDiscoveryTopic(discoveryPrefix, deviceId, oldSlug)
                         publishMessage(client, removeTopic, "", retained = true)
                     }
                 }

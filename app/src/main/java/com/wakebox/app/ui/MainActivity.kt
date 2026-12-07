@@ -31,13 +31,17 @@ import com.wakebox.app.contract.WakeBoxActions
 import com.wakebox.app.contract.WakeBoxViewModel
 import com.wakebox.app.model.Alarm
 import com.wakebox.app.model.AlarmAudioMode
+import com.wakebox.app.model.WakeTimer
 import com.wakebox.app.ui.alarms.AlarmEditorScreen
 import com.wakebox.app.ui.alarms.AlarmsScreen
 import com.wakebox.app.ui.components.AlarmGlyph
+import com.wakebox.app.ui.components.TimerGlyph
 import com.wakebox.app.ui.health.HealthScreen
 import com.wakebox.app.ui.settings.SettingsScreen
 import com.wakebox.app.ui.theme.Wb
 import com.wakebox.app.ui.theme.WakeBoxTheme
+import com.wakebox.app.ui.timers.TimerEditorScreen
+import com.wakebox.app.ui.timers.TimersScreen
 import java.time.DayOfWeek
 
 class MainActivity : ComponentActivity() {
@@ -65,12 +69,18 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class Tab(val label: String) { ALARMS("Alarms"), HEALTH("Health"), SETTINGS("Settings") }
+private enum class Tab(val label: String) {
+    ALARMS("Alarms"),
+    TIMERS("Timers"),
+    HEALTH("Health"),
+    SETTINGS("Settings")
+}
 
 @Composable
 private fun WakeBoxApp(state: MainUiState, actions: WakeBoxActions) {
     var tabIndex by rememberSaveable { mutableIntStateOf(0) }
     var editing by remember { mutableStateOf<Alarm?>(null) }
+    var editingTimer by remember { mutableStateOf<WakeTimer?>(null) }
 
     val alarmBeingEdited = editing
     if (alarmBeingEdited != null) {
@@ -80,6 +90,18 @@ private fun WakeBoxApp(state: MainUiState, actions: WakeBoxActions) {
             settings = state.settings,
             actions = actions,
             onClose = { editing = null }
+        )
+        return
+    }
+
+    val timerBeingEdited = editingTimer
+    if (timerBeingEdited != null) {
+        TimerEditorScreen(
+            initial = timerBeingEdited,
+            existingTimers = state.timers.map { it.timer },
+            settings = state.settings,
+            actions = actions,
+            onClose = { editingTimer = null }
         )
         return
     }
@@ -96,6 +118,9 @@ private fun WakeBoxApp(state: MainUiState, actions: WakeBoxActions) {
                         icon = {
                             when (tab) {
                                 Tab.ALARMS -> AlarmGlyph(
+                                    color = if (tabIndex == index) Wb.Accent else Wb.TextSecondary
+                                )
+                                Tab.TIMERS -> TimerGlyph(
                                     color = if (tabIndex == index) Wb.Accent else Wb.TextSecondary
                                 )
                                 Tab.HEALTH -> BadgedBox(badge = {
@@ -124,6 +149,12 @@ private fun WakeBoxApp(state: MainUiState, actions: WakeBoxActions) {
                     onEdit = { editing = it },
                     onNew = { editing = newAlarm(state) }
                 )
+                Tab.TIMERS -> TimersScreen(
+                    state = state,
+                    actions = actions,
+                    onEdit = { editingTimer = it },
+                    onNew = { editingTimer = newTimer(state) }
+                )
                 Tab.HEALTH -> HealthScreen(state = state, actions = actions)
                 Tab.SETTINGS -> SettingsScreen(state = state, actions = actions)
             }
@@ -147,5 +178,15 @@ private fun newAlarm(state: MainUiState) = Alarm(
     haEnabled = true,
     audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
     snoozeMinutes = state.settings.defaultSnoozeMinutes,
+    escalationMinutes = state.settings.defaultEscalationMinutes
+)
+
+private fun newTimer(state: MainUiState) = WakeTimer(
+    id = "",
+    label = "Nap Time",
+    durationSeconds = 2 * 3600L,
+    haEnabled = true,
+    audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK,
+    snoozeMinutes = 5,
     escalationMinutes = state.settings.defaultEscalationMinutes
 )

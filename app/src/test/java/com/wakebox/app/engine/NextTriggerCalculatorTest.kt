@@ -1,6 +1,8 @@
 package com.wakebox.app.engine
 
 import com.wakebox.app.model.Alarm
+import com.wakebox.app.model.TimerStatus
+import com.wakebox.app.model.WakeTimer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -98,5 +100,76 @@ class NextTriggerCalculatorTest {
         val alarm = Alarm(id = "a1", hour = 5, minute = 30, enabled = false)
 
         assertNull(NextTriggerCalculator.nextTriggerFor(alarm, now))
+    }
+
+    @Test
+    fun `resolveExposedTimerSensors and validateExposedTimerSensor track status and enforce max 5`() {
+        val now = ZonedDateTime.of(2026, 12, 3, 14, 0, 0, 0, zone)
+        val running = WakeTimer(
+            id = "timer_nap",
+            label = "Nap Time",
+            durationSeconds = 7200L,
+            endsAt = now.plusMinutes(90),
+            exposeHaSensor = true
+        )
+        val paused = WakeTimer(
+            id = "timer_tea",
+            label = "Tea",
+            durationSeconds = 300L,
+            pausedRemainingSeconds = 120L,
+            exposeHaSensor = true
+        )
+        val idle = WakeTimer(
+            id = "timer_wash",
+            label = "Wash",
+            durationSeconds = 1800L,
+            exposeHaSensor = true
+        )
+
+        val exposed = NextTriggerCalculator.resolveExposedTimerSensors(listOf(running, paused, idle), now)
+        assertEquals(3, exposed.size)
+
+        val napExposed = exposed.first { it.slug == "nap_time" }
+        assertEquals(TimerStatus.RUNNING, napExposed.status)
+        assertEquals(5400L, napExposed.remainingSeconds)
+        assertEquals(now.plusMinutes(90), napExposed.endsAt)
+
+        val teaExposed = exposed.first { it.slug == "tea" }
+        assertEquals(TimerStatus.PAUSED, teaExposed.status)
+        assertEquals(120L, teaExposed.remainingSeconds)
+        assertNull(teaExposed.endsAt)
+
+        val washExposed = exposed.first { it.slug == "wash" }
+        assertEquals(TimerStatus.IDLE, washExposed.status)
+        assertNull(washExposed.remainingSeconds)
+        assertNull(washExposed.endsAt)
+
+        val five = (1..5).map { idx ->
+            WakeTimer(id = "timer_$idx", label = "Slot $idx", exposeHaSensor = true)
+        }
+        assertNotNull(
+            NextTriggerCalculator.validateExposedTimerSensor(
+                WakeTimer(id = "timer_6", label = "Extra", exposeHaSensor = true),
+                five
+            )
+        )
+        assertNotNull(
+            NextTriggerCalculator.validateExposedTimerSensor(
+                WakeTimer(id = "timer_dup", label = "Slot 1!", exposeHaSensor = true),
+                five.take(2)
+            )
+        )
+        assertNotNull(
+            NextTriggerCalculator.validateExposedTimerSensor(
+                WakeTimer(id = "timer_sym", label = "!!!", exposeHaSensor = true),
+                emptyList()
+            )
+        )
+        assertNull(
+            NextTriggerCalculator.validateExposedTimerSensor(
+                five.first().copy(label = "Slot 1 Renamed"),
+                five
+            )
+        )
     }
 }
