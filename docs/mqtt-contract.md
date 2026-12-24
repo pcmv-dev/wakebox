@@ -27,7 +27,7 @@ Status: locked specification (v1). Last updated: 2026-12-03.
 | `wakebox/<device_id>/health` | App → HA | `true` | `1` | Periodic `WorkManager` heartbeat & permission health snapshot |
 | `wakebox/<device_id>/event` | App → HA | `false` | `1` | Real-time lifecycle events (`ring`, `snooze`, `dismiss`, `escalate`, `fallback`, `missed`) |
 | `wakebox/<device_id>/ack` | HA → App | `false` | `1` | Real-time ACK/NACK from HA correlated by `event_id` |
-| `wakebox/<device_id>/cmd` | HA → App | `true` | `1` | Retained 2-way command(s) (single object, JSON array, or `{"commands": [...]}`) for alarms (`upsert_alarm`, `toggle_alarm`, `skip_next`, `delete_alarm`) and timers (`timer_start`, `timer_pause`, `timer_cancel`, `timer_delete`), consumed and cleared on app open or 15-min `WorkManager` poll (zero idle socket) |
+| `wakebox/<device_id>/cmd` | HA → App | `true` | `1` | Retained 2-way command(s) (single object, JSON array, or `{"commands": [...]}`) for alarms (`upsert_alarm`, `toggle_alarm`, `skip_next`, `delete_alarm`) and timers (`timer_start`, `timer_pause`, `timer_cancel`, `timer_delete`), consumed on app open or 15-min `WorkManager` poll (zero idle socket) and cleared only after the change is saved. The broker keeps just the latest retained message, so send several changes as one array |
 
 ---
 

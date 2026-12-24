@@ -19,6 +19,7 @@ import com.wakebox.app.model.ExposedAlarmSensor
 import com.wakebox.app.model.ExposedTimerSensor
 import com.wakebox.app.model.HealthSnapshot
 import com.wakebox.app.model.NetworkType
+import com.wakebox.app.model.RemoteAlarmCommand
 import com.wakebox.app.model.RingKind
 import com.wakebox.app.model.RingState
 import com.wakebox.app.model.RuntimeAlarmState
@@ -56,6 +57,10 @@ class AlarmCoordinator(
     private val outbox: EventOutbox = NoopEventOutbox
 ) {
     private val stateMutex = Mutex()
+    /** Held across every read-modify-write of the alarm and timer lists. Never held during network I/O. */
+    private val editMutex = Mutex()
+    /** One command poll at a time, so two cannot apply the same message. */
+    private val commandMutex = Mutex()
     private var handshakeJob: Job? = null
     private var escalationJob: Job? = null
 
@@ -75,8 +80,8 @@ class AlarmCoordinator(
 
     // ---- Timers -------------------------------------------------------------------------
 
-    suspend fun upsertTimer(timer: WakeTimer) {
-        val current = repository.timers.value.toMutableList()
+    suspend fun upsertTimer(timer: WakeTimer) = editTimers { all ->
+        val current = all.toMutableList()
         val clamped = timer.copy(
             durationSeconds = timer.durationSeconds.coerceIn(WakeTimer.MIN_DURATION_SECONDS, WakeTimer.MAX_DURATION_SECONDS),
             exposeHaSensor = timer.haEnabled
@@ -107,12 +112,12 @@ class AlarmCoordinator(
         } else {
             current.add(validated)
         }
-        saveTimers(current)
+        current
     }
 
     suspend fun deleteTimer(timerId: String) {
         scheduler.cancelTimer(timerId)
-        saveTimers(repository.timers.value.filterNot { it.id == timerId })
+        editTimers { all -> all.filterNot { it.id == timerId } }
     }
 
     suspend fun startTimer(timerId: String) {
@@ -165,18 +170,21 @@ class AlarmCoordinator(
     /** Toggles skipping the next scheduled occurrence of a repeating alarm. */
     suspend fun toggleSkipNext(alarmId: String) {
         val now = ZonedDateTime.now(clock)
-        val current = repository.alarms.value
-        val target = current.firstOrNull { it.id == alarmId } ?: return
-        if (!target.enabled || target.daysOfWeek.isEmpty()) return
+        editAlarms { current -> skipNextToggled(current, alarmId, now) }
+    }
+
+    private fun skipNextToggled(current: List<Alarm>, alarmId: String, now: ZonedDateTime): List<Alarm>? {
+        val target = current.firstOrNull { it.id == alarmId } ?: return null
+        if (!target.enabled || target.daysOfWeek.isEmpty()) return null
         val currentlySkipped = NextTriggerCalculator.isNextSkipped(target, now)
         val updatedAlarm = if (currentlySkipped) {
             target.copy(skippedTriggerEpochMillis = null)
         } else {
             val next = NextTriggerCalculator.nextTriggerFor(target.copy(skippedTriggerEpochMillis = null), now)
-                ?: return
+                ?: return null
             target.copy(skippedTriggerEpochMillis = next.toInstant().toEpochMilli())
         }
-        saveAlarms(current.map { if (it.id == alarmId) updatedAlarm else it })
+        return current.map { if (it.id == alarmId) updatedAlarm else it }
     }
 
     fun exportBackupJson(): String =
@@ -189,35 +197,45 @@ class AlarmCoordinator(
     suspend fun importBackupJson(rawJson: String): Result<String> {
         val decoded = BackupJson.decodeBackup(rawJson, repository.settings.value.normalizedDeviceId())
         val backup = decoded.getOrElse { return Result.failure(it) }
-        repository.alarms.value.forEach { scheduler.cancelAlarm(it.id) }
-        repository.timers.value.forEach { scheduler.cancelTimer(it.id) }
-        repository.updateSettings(backup.settings)
-        repository.saveAlarms(backup.alarms)
-        repository.saveTimers(backup.timers)
-        timerNotifier.sync(backup.timers)
+        editMutex.withLock {
+            repository.alarms.value.forEach { scheduler.cancelAlarm(it.id) }
+            repository.timers.value.forEach { scheduler.cancelTimer(it.id) }
+            repository.updateSettings(backup.settings)
+            repository.saveAlarms(backup.alarms)
+            repository.saveTimers(backup.timers)
+            timerNotifier.sync(backup.timers)
+        }
         syncAlarmsAndPublish()
         return Result.success("Restored ${backup.alarms.size} alarms, ${backup.timers.size} timers, and settings")
     }
 
-    private suspend fun updateTimer(timerId: String, transform: (WakeTimer) -> WakeTimer) {
-        val current = repository.timers.value
-        if (current.none { it.id == timerId }) return
-        saveTimers(current.map { if (it.id == timerId) transform(it) else it })
+    private suspend fun updateTimer(timerId: String, transform: (WakeTimer) -> WakeTimer) = editTimers { current ->
+        if (current.none { it.id == timerId }) null
+        else current.map { if (it.id == timerId) transform(it) else it }
     }
 
-    private suspend fun saveTimers(timers: List<WakeTimer>) {
-        repository.saveTimers(timers)
-        timerNotifier.sync(timers)
+    /** Saves the result of [transform] (null means no change), then syncs outside the lock. */
+    private suspend fun editTimers(transform: (List<WakeTimer>) -> List<WakeTimer>?) {
+        editMutex.withLock {
+            val next = transform(repository.timers.value) ?: return
+            repository.saveTimers(next)
+            timerNotifier.sync(next)
+        }
         syncAlarmsAndPublish()
     }
 
-    suspend fun saveAlarms(alarms: List<Alarm>) {
-        repository.saveAlarms(alarms)
+    private suspend fun editAlarms(transform: (List<Alarm>) -> List<Alarm>?) {
+        editMutex.withLock {
+            val next = transform(repository.alarms.value) ?: return
+            repository.saveAlarms(next)
+        }
         syncAlarmsAndPublish()
     }
 
-    suspend fun upsertAlarm(alarm: Alarm) {
-        val current = repository.alarms.value.toMutableList()
+    suspend fun saveAlarms(alarms: List<Alarm>) = editAlarms { alarms }
+
+    suspend fun upsertAlarm(alarm: Alarm) = editAlarms { all ->
+        val current = all.toMutableList()
         val synced = alarm.copy(exposeHaSensor = alarm.haEnabled)
         val haCapReached = synced.haEnabled &&
             current.count { it.id != synced.id && it.haEnabled } >= Alarm.MAX_EXPOSED_HA_SENSORS
@@ -236,20 +254,16 @@ class AlarmCoordinator(
         }
         val idx = current.indexOfFirst { it.id == validatedAlarm.id }
         if (idx >= 0) current[idx] = validatedAlarm else current.add(validatedAlarm)
-        saveAlarms(current)
+        current
     }
 
     suspend fun deleteAlarm(alarmId: String) {
-        val updated = repository.alarms.value.filterNot { it.id == alarmId }
         scheduler.cancelAlarm(alarmId)
-        saveAlarms(updated)
+        editAlarms { all -> all.filterNot { it.id == alarmId } }
     }
 
-    suspend fun toggleAlarm(alarmId: String, enabled: Boolean) {
-        val updated = repository.alarms.value.map {
-            if (it.id == alarmId) it.copy(enabled = enabled) else it
-        }
-        saveAlarms(updated)
+    suspend fun toggleAlarm(alarmId: String, enabled: Boolean) = editAlarms { all ->
+        all.map { if (it.id == alarmId) it.copy(enabled = enabled) else it }
     }
 
     suspend fun updateSettings(newSettings: WakeBoxSettings) {
@@ -355,12 +369,32 @@ class AlarmCoordinator(
         return true to res
     }
 
-    suspend fun pullAndApplyRemoteCommands(): Int {
+    suspend fun pullAndApplyRemoteCommands(): Int = commandMutex.withLock {
         val curSettings = repository.settings.value
-        if (!canReachMqtt(curSettings, healthChecker.networkType())) return 0
-        val cmds = haBridge.fetchPendingCommandsAndClear(curSettings).getOrNull().orEmpty()
-        if (cmds.isEmpty()) return 0
+        if (!canReachMqtt(curSettings, healthChecker.networkType())) return@withLock 0
+        var count = 0
+        var changed = false
+        haBridge.consumeCommands(
+            settings = curSettings,
+            apply = { payload, cmds ->
+                val hash = ContractJson.discoveryFingerprint(payload)
+                // Already applied if an earlier poll saved it but could not clear it.
+                if (hash != repository.runtimeState.value.appliedCommandHash) {
+                    if (editMutex.withLock { applyCommands(cmds) }) changed = true
+                    repository.updateRuntimeState(repository.runtimeState.value.copy(appliedCommandHash = hash))
+                    count += cmds.size
+                }
+            },
+            cleared = {
+                repository.updateRuntimeState(repository.runtimeState.value.copy(appliedCommandHash = null))
+            }
+        )
+        if (changed) syncAlarmsAndPublish()
+        count
+    }
 
+    /** Saves the edits in [cmds] and returns whether anything changed. Call with [editMutex] held. */
+    private suspend fun applyCommands(cmds: List<RemoteAlarmCommand>): Boolean {
         val now = ZonedDateTime.now(clock)
         val updatedAlarms = repository.alarms.value.toMutableList()
         val updatedTimers = repository.timers.value.toMutableList()
@@ -540,10 +574,7 @@ class AlarmCoordinator(
             repository.saveTimers(updatedTimers)
             timerNotifier.sync(updatedTimers)
         }
-        if (alarmsChanged || timersChanged) {
-            syncAlarmsAndPublish()
-        }
-        return cmds.size
+        return alarmsChanged || timersChanged
     }
 
     suspend fun syncAlarmsAndPublish(): Result<Unit> {
@@ -631,11 +662,13 @@ class AlarmCoordinator(
         if (storedTimer != null && !isSnooze && storedTimer.status != TimerStatus.IDLE) {
             // The countdown is done: reset to idle so its HA sensor flips to unknown and the
             // card shows the full duration again, ready for the next nap.
-            val resetTimers = repository.timers.value.map {
-                if (it.id == storedTimer.id) it.copy(endsAt = null, pausedRemainingSeconds = null) else it
+            editMutex.withLock {
+                val resetTimers = repository.timers.value.map {
+                    if (it.id == storedTimer.id) it.copy(endsAt = null, pausedRemainingSeconds = null) else it
+                }
+                bestEffort("Resetting the timer") { repository.saveTimers(resetTimers) }
+                bestEffort("Updating the timer notification") { timerNotifier.sync(resetTimers) }
             }
-            bestEffort("Resetting the timer") { repository.saveTimers(resetTimers) }
-            bestEffort("Updating the timer notification") { timerNotifier.sync(resetTimers) }
         }
         // Timers ring through the exact same pipeline as alarms, so project them onto an Alarm.
         val storedAlarm = if (alarmId == TEST_RING_ID) {
@@ -919,14 +952,19 @@ class AlarmCoordinator(
         bestEffort("Clearing the snooze") { repository.updateRuntimeState(clearedRuntime) }
 
         if (session != null) {
-            val currentAlarms = repository.alarms.value
-            val matched = currentAlarms.firstOrNull { it.id == session.alarmId }
-            if (matched != null && matched.daysOfWeek.isEmpty()) {
-                val updated = currentAlarms.map {
-                    if (it.id == matched.id) it.copy(enabled = false) else it
+            val oneTime = editMutex.withLock {
+                val currentAlarms = repository.alarms.value
+                val matched = currentAlarms.firstOrNull { it.id == session.alarmId && it.daysOfWeek.isEmpty() }
+                if (matched != null) {
+                    val updated = currentAlarms.map {
+                        if (it.id == matched.id) it.copy(enabled = false) else it
+                    }
+                    bestEffort("Disabling the one-time alarm") { repository.saveAlarms(updated) }
                 }
-                bestEffort("Disabling the one-time alarm") { repository.saveAlarms(updated) }
-                scheduler.cancelAlarm(matched.id)
+                matched
+            }
+            if (oneTime != null) {
+                scheduler.cancelAlarm(oneTime.id)
             } else {
                 scheduler.rescheduleAll(repository.alarms.value, clearedRuntime, now)
             }

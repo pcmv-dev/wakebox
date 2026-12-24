@@ -12,8 +12,10 @@ import com.wakebox.app.model.RemoteAlarmCommand
 import com.wakebox.app.model.StateSnapshotPayload
 import com.wakebox.app.model.WakeBoxSettings
 import com.wakebox.app.model.WakeTimer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -263,45 +265,51 @@ class MqttHaBridge : HaBridge {
             }
         }
 
-    override suspend fun fetchPendingCommandsAndClear(settings: WakeBoxSettings): Result<List<RemoteAlarmCommand>> =
+    override suspend fun consumeCommands(
+        settings: WakeBoxSettings,
+        apply: suspend (payload: String, commands: List<RemoteAlarmCommand>) -> Unit,
+        cleared: suspend () -> Unit
+    ): Result<Unit> =
         withContext(Dispatchers.IO) {
             if (settings.brokerHost.isBlank()) {
-                return@withContext Result.success(emptyList())
+                return@withContext Result.success(Unit)
             }
-            val deviceId = settings.normalizedDeviceId()
-            val topic = ContractJson.cmdTopic(deviceId)
-            val deferred = CompletableDeferred<String?>()
-            val client = try {
-                connectClient(settings)
-            } catch (t: Throwable) {
-                return@withContext Result.failure(t)
-            }
+            val topic = ContractJson.cmdTopic(settings.normalizedDeviceId())
+            val incoming = Channel<String>(Channel.UNLIMITED)
             try {
-                client.setCallback(object : MqttCallback {
-                    override fun connectionLost(cause: Throwable?) {
-                        if (!deferred.isCompleted) deferred.complete(null)
-                    }
+                val client = connectClient(settings)
+                try {
+                    client.setCallback(object : MqttCallback {
+                        override fun connectionLost(cause: Throwable?) {
+                            incoming.close()
+                        }
 
-                    override fun messageArrived(msgTopic: String?, message: MqttMessage?) {
-                        val raw = message?.payload?.toString(Charsets.UTF_8)
-                        if (!deferred.isCompleted) deferred.complete(raw)
-                    }
+                        override fun messageArrived(msgTopic: String?, message: MqttMessage?) {
+                            val raw = message?.payload?.toString(Charsets.UTF_8)
+                            // Our own clear comes back as a blank message.
+                            if (!raw.isNullOrBlank()) incoming.trySend(raw)
+                        }
 
-                    override fun deliveryComplete(token: IMqttDeliveryToken?) = Unit
-                })
-                client.subscribe(topic, 1)
-                val raw = withTimeoutOrNull(450L) { deferred.await() }
-                if (raw.isNullOrBlank()) {
-                    return@withContext Result.success(emptyList())
+                        override fun deliveryComplete(token: IMqttDeliveryToken?) = Unit
+                    })
+                    client.subscribe(topic, 1)
+                    consumeRetained(
+                        incoming = incoming,
+                        windowMs = COMMAND_WINDOW_MS,
+                        handle = { apply(it, ContractJson.decodeCommands(it)) },
+                        clear = {
+                            publishMessage(client, topic, "", retained = true)
+                            cleared()
+                        }
+                    )
+                    Result.success(Unit)
+                } finally {
+                    closeQuietly(client)
                 }
-                val cmds = ContractJson.decodeCommands(raw)
-                // Clear retained command once consumed so it never replays.
-                publishMessage(client, topic, "", retained = true)
-                Result.success(cmds)
+            } catch (e: CancellationException) {
+                throw e
             } catch (t: Throwable) {
                 Result.failure(t)
-            } finally {
-                closeQuietly(client)
             }
         }
 
@@ -352,5 +360,6 @@ class MqttHaBridge : HaBridge {
     companion object {
         private const val CONNECT_TIMEOUT_SECONDS = 3
         private const val OPERATION_TIMEOUT_MS = 2_000L
+        private const val COMMAND_WINDOW_MS = 450L
     }
 }

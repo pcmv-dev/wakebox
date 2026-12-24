@@ -25,6 +25,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
@@ -832,6 +833,74 @@ class AlarmCoordinatorTest {
     }
 
     @Test
+    fun `command that could not be cleared is not applied twice`() = runTest {
+        val repo = FakeRepo(listOf(Alarm(id = "work", hour = 6, minute = 0)), configuredSettings)
+        val bridge = FakeHaBridge(HandshakeResult.TimedOut)
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+        bridge.pendingCommands += RemoteAlarmCommand(commandId = "c1", action = "toggle_alarm", targetAlarmId = "work", enabled = false)
+        bridge.failClear = true
+
+        assertEquals(1, coordinator.pullAndApplyRemoteCommands())
+        coordinator.toggleAlarm("work", true)
+        bridge.failClear = false
+
+        assertEquals(0, coordinator.pullAndApplyRemoteCommands())
+        assertTrue(repo.alarms.value.single().enabled)
+        assertTrue(bridge.pendingCommands.isEmpty())
+        assertNull(repo.runtimeState.value.appliedCommandHash)
+    }
+
+    @Test
+    fun `command stays pending when it cannot be saved`() = runTest {
+        val repo = object : WakeBoxRepository by FakeRepo(listOf(Alarm(id = "work", hour = 6, minute = 0)), configuredSettings) {
+            override suspend fun saveAlarms(alarms: List<Alarm>): Unit = throw IOException("disk full")
+        }
+        val bridge = FakeHaBridge(HandshakeResult.TimedOut)
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+        bridge.pendingCommands += RemoteAlarmCommand(commandId = "c1", action = "toggle_alarm", targetAlarmId = "work", enabled = false)
+
+        coordinator.pullAndApplyRemoteCommands()
+
+        assertEquals(1, bridge.pendingCommands.size)
+    }
+
+    @Test
+    fun `local edit made while a command is being saved keeps both changes`() = runTest {
+        val gate = CompletableDeferred<Unit>()
+        val base = FakeRepo(
+            listOf(Alarm(id = "a", hour = 6, minute = 0), Alarm(id = "b", hour = 7, minute = 0)),
+            configuredSettings
+        )
+        val repo = object : WakeBoxRepository by base {
+            override suspend fun saveAlarms(alarms: List<Alarm>) {
+                gate.await()
+                base.saveAlarms(alarms)
+            }
+        }
+        val bridge = FakeHaBridge(HandshakeResult.TimedOut)
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+        bridge.pendingCommands += RemoteAlarmCommand(commandId = "c1", action = "toggle_alarm", targetAlarmId = "a", enabled = false)
+
+        launch { coordinator.pullAndApplyRemoteCommands() }
+        runCurrent()
+        launch { coordinator.toggleAlarm("b", false) }
+        runCurrent()
+        gate.complete(Unit)
+        runCurrent()
+
+        assertEquals(listOf(false, false), repo.alarms.value.map { it.enabled })
+    }
+
+    @Test
     fun `rejected backup import leaves existing alarms alone`() = runTest {
         val repo = FakeRepo(listOf(Alarm(id = "keep", hour = 6, minute = 0)))
         val coordinator = AlarmCoordinator(
@@ -1013,10 +1082,19 @@ class AlarmCoordinatorTest {
 
         override suspend fun testConnection(settings: WakeBoxSettings) = Result.success("ok")
 
-        override suspend fun fetchPendingCommandsAndClear(settings: WakeBoxSettings): Result<List<RemoteAlarmCommand>> {
-            val copy = pendingCommands.toList()
-            pendingCommands.clear()
-            return Result.success(copy)
+        var failClear = false
+
+        override suspend fun consumeCommands(
+            settings: WakeBoxSettings,
+            apply: suspend (payload: String, commands: List<RemoteAlarmCommand>) -> Unit,
+            cleared: suspend () -> Unit
+        ): Result<Unit> = runCatching {
+            if (pendingCommands.isNotEmpty()) {
+                apply(pendingCommands.toString(), pendingCommands.toList())
+                if (failClear) throw IOException("connection lost")
+                pendingCommands.clear()
+                cleared()
+            }
         }
     }
 

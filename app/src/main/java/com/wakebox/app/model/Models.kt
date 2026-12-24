@@ -343,5 +343,7 @@ data class RuntimeAlarmState(
     val snoozeCount: Int = 0,
     val lastPublishedDiscoveryHash: String? = null,
     val publishedExposedSlugs: Set<String> = emptySet(),
-    val publishedTimerSlugs: Set<String> = emptySet()
+    val publishedTimerSlugs: Set<String> = emptySet(),
+    /** Set from applying a remote command until the broker is told to drop it. */
+    val appliedCommandHash: String? = null
 )

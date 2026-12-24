@@ -93,6 +93,7 @@ class WakeBoxStore(context: Context) : WakeBoxRepository {
                 put("snoozeCount", runtimeState.snoozeCount)
                 put("lastPublishedDiscoveryHash", runtimeState.lastPublishedDiscoveryHash ?: JSONObject.NULL)
                 put("publishedExposedSlugs", JSONArray(runtimeState.publishedExposedSlugs.sorted()))
+                put("appliedCommandHash", runtimeState.appliedCommandHash ?: JSONObject.NULL)
                 put("publishedTimerSlugs", JSONArray(runtimeState.publishedTimerSlugs.sorted()))
             }
             // Memory first: a failed write must not make the next reschedule drop a pending snooze.
@@ -141,7 +142,8 @@ class WakeBoxStore(context: Context) : WakeBoxRepository {
                 snoozeCount = o.optInt("snoozeCount", 0),
                 lastPublishedDiscoveryHash = lastDiscoveryHash,
                 publishedExposedSlugs = publishedSlugs,
-                publishedTimerSlugs = publishedTimerSlugs
+                publishedTimerSlugs = publishedTimerSlugs,
+                appliedCommandHash = if (o.isNull("appliedCommandHash")) null else o.optString("appliedCommandHash")
             )
         } ?: RuntimeAlarmState()
 

@@ -51,6 +51,13 @@ interface HaBridge {
 
     suspend fun testConnection(settings: WakeBoxSettings): Result<String>
 
-    suspend fun fetchPendingCommandsAndClear(settings: WakeBoxSettings): Result<List<RemoteAlarmCommand>> =
-        Result.success(emptyList())
+    /**
+     * Passes each pending command payload to [apply] and removes it from the broker only after
+     * [apply] returns. [cleared] is called once the removal has been sent.
+     */
+    suspend fun consumeCommands(
+        settings: WakeBoxSettings,
+        apply: suspend (payload: String, commands: List<RemoteAlarmCommand>) -> Unit,
+        cleared: suspend () -> Unit
+    ): Result<Unit> = Result.success(Unit)
 }
