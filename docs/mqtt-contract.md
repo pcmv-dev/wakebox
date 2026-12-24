@@ -478,6 +478,7 @@ sequenceDiagram
 | `MQTT_OPERATION_TIMEOUT_MS` | `2000` | Limit on each publish / subscribe |
 | `HA_CAST_PLAYING_TIMEOUT_S` | `6` | HA aborts Cast wait & sends NACK `nest_failed` at 6 s so phone falls back cleanly before 8 s |
 | `DISMISS_PUBLISH_RETRY_MS` | `10000` | Retry QoS 1 dismiss/snooze publish on a brief Wi-Fi blip |
+| `QUEUED_EVENT_MAX_AGE_MS` | `600000` | An unsent `dismiss` / `snooze` is retried in the background for up to 10 min, unless a new ring starts. Delivery is at-least-once: HA should ignore a repeated `event_id` + `event_type` |
 | `HEARTBEAT_INTERVAL_HOURS` | `2` | `WorkManager` periodic health publish (HA alerts if stale > 6 h or `permission_health` turns `on`) |
 | `COMMAND_POLL_INTERVAL_MINUTES` | `15` | `WorkManager` (`NetworkType.CONNECTED`) periodic `cmd` poll |
 | `DEFAULT_SNOOZE_MINUTES` | `9` | Configurable per alarm or globally |

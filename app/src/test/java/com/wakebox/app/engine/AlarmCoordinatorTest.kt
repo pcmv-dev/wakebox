@@ -746,6 +746,91 @@ class AlarmCoordinatorTest {
         assertNull(coordinator.activeSession.value)
     }
 
+    private class FlakyBridge(
+        val fake: FakeHaBridge = FakeHaBridge(HandshakeResult.TimedOut)
+    ) : HaBridge by fake {
+        var online = false
+        val sent = mutableListOf<AlarmEventType>()
+        override suspend fun publishEventWithRetry(
+            settings: WakeBoxSettings,
+            event: AlarmEventPayload,
+            statePayload: StateSnapshotPayload,
+            retryWindowMs: Long
+        ): Result<Unit> {
+            if (!online) return Result.failure(IOException("offline"))
+            sent += event.eventType
+            return Result.success(Unit)
+        }
+    }
+
+    private class FakeOutbox : EventOutbox {
+        var queued: AlarmEventPayload? = null
+        var queuedAt = 0L
+        override fun schedule(event: AlarmEventPayload, queuedAtMillis: Long, delayMillis: Long) {
+            queued = event
+            queuedAt = queuedAtMillis
+        }
+        override fun cancel(eventId: String) {
+            if (queued?.eventId == eventId) queued = null
+        }
+        override fun cancelAll() {
+            queued = null
+        }
+    }
+
+    private val localHaAlarm = Alarm(id = "work", hour = 5, minute = 30, haEnabled = true, audioMode = AlarmAudioMode.PHONE_LOCAL)
+
+    @Test
+    fun `unsent dismiss stays queued until delivered, and a sent one is dropped`() = runTest {
+        val bridge = FlakyBridge()
+        val outbox = FakeOutbox()
+        val coordinator = AlarmCoordinator(
+            FakeRepo(listOf(localHaAlarm), configuredSettings), FakeScheduler(), FakeAudioController(), bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock, outbox = outbox
+        )
+
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+        coordinator.dismiss()
+        val event = outbox.queued!!
+        assertEquals(AlarmEventType.DISMISS, event.eventType)
+        assertFalse(coordinator.deliverQueuedEvent(event, outbox.queuedAt))
+
+        bridge.online = true
+        assertTrue(coordinator.deliverQueuedEvent(event, outbox.queuedAt))
+        assertEquals(listOf(AlarmEventType.DISMISS), bridge.sent)
+
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+        assertNull(outbox.queued)
+        coordinator.snooze()
+        assertNull(outbox.queued)
+    }
+
+    @Test
+    fun `dismiss with no network is queued, and old or superseded events are not sent`() = runTest {
+        val bridge = FlakyBridge().apply { online = true }
+        val outbox = FakeOutbox()
+        val coordinator = AlarmCoordinator(
+            FakeRepo(listOf(localHaAlarm), configuredSettings), FakeScheduler(), FakeAudioController(), bridge,
+            FakeHealthChecker(NetworkType.NONE), this, fixedClock, outbox = outbox
+        )
+
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+        coordinator.dismiss()
+        val event = outbox.queued!!
+
+        val tooOld = outbox.queuedAt - AlarmCoordinator.QUEUED_EVENT_MAX_AGE_MS - 1
+        assertTrue(coordinator.deliverQueuedEvent(event, tooOld))
+
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+        assertTrue(coordinator.deliverQueuedEvent(event, outbox.queuedAt))
+        assertTrue(bridge.sent.isEmpty())
+        coordinator.dismiss()
+    }
+
     @Test
     fun `rejected backup import leaves existing alarms alone`() = runTest {
         val repo = FakeRepo(listOf(Alarm(id = "keep", hour = 6, minute = 0)))

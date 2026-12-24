@@ -266,13 +266,15 @@ class WakeBoxViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun snoozeActiveAlarm() {
-        viewModelScope.launch {
+        // App scope: the ringing screen closes at once, which would cancel its own scope mid-send.
+        app.appScope.launch {
             coordinator.snooze()
         }
     }
 
     override fun dismissActiveAlarm() {
-        viewModelScope.launch {
+        // App scope: the ringing screen closes at once, which would cancel its own scope mid-send.
+        app.appScope.launch {
             coordinator.dismiss("user_swipe")
         }
     }

@@ -52,7 +52,8 @@ class AlarmCoordinator(
     private val scope: CoroutineScope,
     private val clock: Clock = Clock.systemDefaultZone(),
     private val mediaServer: RingtoneMediaServer = NoopRingtoneMediaServer,
-    private val timerNotifier: TimerNotifier = NoopTimerNotifier
+    private val timerNotifier: TimerNotifier = NoopTimerNotifier,
+    private val outbox: EventOutbox = NoopEventOutbox
 ) {
     private val stateMutex = Mutex()
     private var handshakeJob: Job? = null
@@ -735,6 +736,8 @@ class AlarmCoordinator(
             }
         )
 
+        bestEffort("Dropping the queued event") { outbox.cancelAll() }
+
         stateMutex.withLock {
             handshakeJob?.cancel()
             escalationJob?.cancel()
@@ -871,19 +874,22 @@ class AlarmCoordinator(
         }
         scheduler.scheduleSnooze(session.alarmId, snoozeUntil)
 
-        if (!canReachMqtt(curSettings, healthChecker.networkType())) {
-            _lastSyncStatus.value = "Snoozed locally until ${snoozeUntil.toLocalTime().withNano(0)}"
-            return
-        }
-
-        val statePayload = buildStateSnapshot(now)
         val snoozeEvent = buildEvent(
             type = AlarmEventType.SNOOZE,
             session = session.copy(snoozeCount = newSnoozeCount),
             snoozeUntil = snoozeUntil,
             reason = "user_snooze"
         )
+        val reachable = canReachMqtt(curSettings, healthChecker.networkType())
+        queueEvent(snoozeEvent, curSettings, reachable)
+        if (!reachable) {
+            _lastSyncStatus.value = "Snoozed locally until ${snoozeUntil.toLocalTime().withNano(0)}"
+            return
+        }
+
+        val statePayload = buildStateSnapshot(now)
         val res = haBridge.publishEventWithRetry(curSettings, snoozeEvent, statePayload, 10_000L)
+        if (res.isSuccess) unqueueEvent(snoozeEvent)
         _lastSyncStatus.value = res.fold(
             onSuccess = { "Snoozed until ${snoozeUntil.toLocalTime().withNano(0)}" },
             onFailure = { "Snoozed locally (MQTT failed: ${it.message})" }
@@ -925,19 +931,22 @@ class AlarmCoordinator(
                 scheduler.rescheduleAll(repository.alarms.value, clearedRuntime, now)
             }
 
-            if (!canReachMqtt(curSettings, healthChecker.networkType())) {
-                _lastSyncStatus.value = "Dismissed locally"
-                return
-            }
-
-            val statePayload = buildStateSnapshot(now)
             val dismissEvent = buildEvent(
                 type = AlarmEventType.DISMISS,
                 session = session,
                 snoozeUntil = null,
                 reason = reason
             )
+            val reachable = canReachMqtt(curSettings, healthChecker.networkType())
+            queueEvent(dismissEvent, curSettings, reachable)
+            if (!reachable) {
+                _lastSyncStatus.value = "Dismissed locally"
+                return
+            }
+
+            val statePayload = buildStateSnapshot(now)
             val res = haBridge.publishEventWithRetry(curSettings, dismissEvent, statePayload, 10_000L)
+            if (res.isSuccess) unqueueEvent(dismissEvent)
             _lastSyncStatus.value = res.fold(
                 onSuccess = { "Dismissed and synced to HA" },
                 onFailure = { "Dismissed locally (MQTT failed: ${it.message})" }
@@ -945,6 +954,33 @@ class AlarmCoordinator(
         } else {
             syncAlarmsAndPublish()
         }
+    }
+
+    /** Queued before sending, so the event is not lost if this process dies mid-retry. */
+    private fun queueEvent(event: AlarmEventPayload, settings: WakeBoxSettings, reachable: Boolean) {
+        if (settings.brokerHost.isBlank()) return
+        // When sending directly, the backup waits until those attempts are over to avoid a double send.
+        val delayMillis = if (reachable) QUEUED_EVENT_DELAY_MS else 0L
+        bestEffort("Queueing the ${event.eventType.wireName} event") {
+            outbox.schedule(event, clock.millis(), delayMillis)
+        }
+    }
+
+    private fun unqueueEvent(event: AlarmEventPayload) {
+        bestEffort("Dropping the queued event") { outbox.cancel(event.eventId) }
+    }
+
+    /** Returns true when the queued event needs no further attempts: sent, too old or superseded. */
+    suspend fun deliverQueuedEvent(event: AlarmEventPayload, queuedAtMillis: Long): Boolean {
+        // Home Assistant acts on these (stop speaker, morning routine), so never send one very late.
+        if (clock.millis() - queuedAtMillis > QUEUED_EVENT_MAX_AGE_MS) return true
+        val active = _activeSession.value
+        if (active != null && active.eventId != event.eventId) return true
+        val curSettings = repository.settings.value
+        if (curSettings.brokerHost.isBlank()) return true
+        if (!canReachMqtt(curSettings, healthChecker.networkType())) return false
+        val state = buildStateSnapshot(ZonedDateTime.now(clock))
+        return haBridge.publishEventWithRetry(curSettings, event, state, 0L).isSuccess
     }
 
     fun silenceLocalOnly() {
@@ -1119,6 +1155,8 @@ class AlarmCoordinator(
     companion object {
         const val LATE_WAKE_THRESHOLD_SECONDS = 120L
         const val HANDSHAKE_GRACE_MS = 2_000L
+        const val QUEUED_EVENT_DELAY_MS = 30_000L
+        const val QUEUED_EVENT_MAX_AGE_MS = 10 * 60_000L
         const val TEST_RING_ID = "alarm_test_ring"
     }
 }

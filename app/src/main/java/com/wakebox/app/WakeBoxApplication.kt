@@ -15,6 +15,7 @@ import com.wakebox.app.engine.AndroidRingtoneMediaServer
 import com.wakebox.app.service.AndroidTimerNotifier
 import com.wakebox.app.service.CommandSyncWorker
 import com.wakebox.app.service.HeartbeatWorker
+import com.wakebox.app.service.WorkManagerEventOutbox
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -66,7 +67,8 @@ class WakeBoxApplication : Application() {
             healthChecker = healthChecker,
             scope = appScope,
             mediaServer = mediaServer,
-            timerNotifier = timerNotifier
+            timerNotifier = timerNotifier,
+            outbox = WorkManagerEventOutbox(this)
         )
         timerNotifier.sync(store.timers.value)
 
