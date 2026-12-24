@@ -33,6 +33,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 import java.time.Clock
 import java.time.DayOfWeek
 import java.time.Instant
@@ -625,6 +626,70 @@ class AlarmCoordinatorTest {
         assertEquals("Test Ring", coordinator.activeSession.value?.alarmLabel)
         assertEquals(AudioSource.HA_REMOTE, coordinator.activeSession.value?.audioSource)
         coordinator.dismiss("user_swipe")
+    }
+
+    @Test
+    fun `alarm still rings, snoozes and dismisses when storage, scheduling and ringtone server fail`() = runTest {
+        val alarm = Alarm(
+            id = "work",
+            hour = 5,
+            minute = 30,
+            haEnabled = true,
+            audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK
+        )
+        val repo = object : WakeBoxRepository by FakeRepo(listOf(alarm), configuredSettings) {
+            override suspend fun saveAlarms(alarms: List<Alarm>): Unit = throw IOException("disk full")
+            override suspend fun updateRuntimeState(runtimeState: RuntimeAlarmState): Unit =
+                throw IOException("disk full")
+        }
+        var snoozedUntil: ZonedDateTime? = null
+        val scheduler = object : AlarmScheduler by FakeScheduler() {
+            override fun rescheduleAll(alarms: List<Alarm>, runtimeState: RuntimeAlarmState, now: ZonedDateTime): Int =
+                throw SecurityException("no exact alarms")
+            override fun rescheduleTimers(timers: List<WakeTimer>): Int = 0
+            override fun scheduleSnooze(alarmId: String, triggerAt: ZonedDateTime) {
+                snoozedUntil = triggerAt
+            }
+        }
+        val mediaServer = object : RingtoneMediaServer {
+            override fun startFor(ringtoneUri: String?): String? = throw SecurityException("uri gone")
+            override fun stop() = Unit
+        }
+        val audio = FakeAudioController()
+        val coordinator = AlarmCoordinator(
+            repo, scheduler, audio, FakeHaBridge(HandshakeResult.TimedOut),
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock, mediaServer
+        )
+
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+        assertTrue(audio.isPlaying())
+
+        coordinator.snooze()
+        assertFalse(audio.isPlaying())
+        assertNotNull(snoozedUntil)
+
+        coordinator.onAlarmFired("work", isSnooze = true, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+        assertTrue(audio.isPlaying())
+
+        coordinator.dismiss("user_swipe")
+        assertFalse(audio.isPlaying())
+        assertNull(coordinator.activeSession.value)
+    }
+
+    @Test
+    fun `rejected backup import leaves existing alarms alone`() = runTest {
+        val repo = FakeRepo(listOf(Alarm(id = "keep", hour = 6, minute = 0)))
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), FakeHaBridge(HandshakeResult.TimedOut),
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        val res = coordinator.importBackupJson("""{"settings": {}}""")
+
+        assertTrue(res.isFailure)
+        assertEquals(listOf("keep"), repo.alarms.value.map { it.id })
     }
 
     private class FakeRepo(

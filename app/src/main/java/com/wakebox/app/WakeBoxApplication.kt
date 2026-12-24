@@ -3,6 +3,7 @@ package com.wakebox.app
 import android.app.Application
 import android.content.Context
 import android.os.UserManager
+import android.util.Log
 import com.wakebox.app.bridge.HaBridge
 import com.wakebox.app.bridge.MqttHaBridge
 import com.wakebox.app.data.WakeBoxStore
@@ -14,13 +15,18 @@ import com.wakebox.app.engine.AndroidRingtoneMediaServer
 import com.wakebox.app.service.AndroidTimerNotifier
 import com.wakebox.app.service.CommandSyncWorker
 import com.wakebox.app.service.HeartbeatWorker
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 
 class WakeBoxApplication : Application() {
 
-    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // Without a handler, one failed background task would take down the process and a ringing alarm with it.
+    val appScope: CoroutineScope = CoroutineScope(
+        SupervisorJob() + Dispatchers.Default +
+            CoroutineExceptionHandler { _, t -> Log.e("WakeBox", "Background task failed", t) }
+    )
 
     lateinit var store: WakeBoxStore
         private set

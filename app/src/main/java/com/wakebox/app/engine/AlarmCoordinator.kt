@@ -1,5 +1,6 @@
 package com.wakebox.app.engine
 
+import android.util.Log
 import com.wakebox.app.BuildConfig
 import com.wakebox.app.bridge.HaBridge
 import com.wakebox.app.bridge.HandshakeResult
@@ -25,6 +26,7 @@ import com.wakebox.app.model.StateSnapshotPayload
 import com.wakebox.app.model.TimerStatus
 import com.wakebox.app.model.WakeBoxSettings
 import com.wakebox.app.model.WakeTimer
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -609,6 +611,17 @@ class AlarmCoordinator(
         return res.map { health }
     }
 
+    /** Bookkeeping around a ring must never stop the ring itself (full disk, system service errors). */
+    private inline fun <T> bestEffort(what: String, block: () -> T): T? =
+        try {
+            block()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.w("WakeBox", "$what failed", e)
+            null
+        }
+
     suspend fun onAlarmFired(alarmId: String, isSnooze: Boolean, scheduledAtMillis: Long) {
         val now = ZonedDateTime.now(clock)
         val curSettings = repository.settings.value
@@ -620,8 +633,8 @@ class AlarmCoordinator(
             val resetTimers = repository.timers.value.map {
                 if (it.id == storedTimer.id) it.copy(endsAt = null, pausedRemainingSeconds = null) else it
             }
-            repository.saveTimers(resetTimers)
-            timerNotifier.sync(resetTimers)
+            bestEffort("Resetting the timer") { repository.saveTimers(resetTimers) }
+            bestEffort("Updating the timer notification") { timerNotifier.sync(resetTimers) }
         }
         // Timers ring through the exact same pipeline as alarms, so project them onto an Alarm.
         val storedAlarm = if (alarmId == TEST_RING_ID) {
@@ -676,14 +689,18 @@ class AlarmCoordinator(
         val eventId = generateEventId(now)
 
         if (isSnooze) {
-            repository.updateRuntimeState(
-                repository.runtimeState.value.copy(snoozeAlarmId = null, snoozeUntil = null)
-            )
+            bestEffort("Clearing the snooze") {
+                repository.updateRuntimeState(
+                    repository.runtimeState.value.copy(snoozeAlarmId = null, snoozeUntil = null)
+                )
+            }
         }
-        scheduler.rescheduleAll(repository.alarms.value, repository.runtimeState.value, now)
-        scheduler.rescheduleTimers(repository.timers.value)
+        bestEffort("Rescheduling alarms") {
+            scheduler.rescheduleAll(repository.alarms.value, repository.runtimeState.value, now)
+        }
+        bestEffort("Rescheduling timers") { scheduler.rescheduleTimers(repository.timers.value) }
 
-        val network = healthChecker.networkType()
+        val network = bestEffort("Reading the network type") { healthChecker.networkType() } ?: NetworkType.NONE
         val canUseMqtt = canReachMqtt(curSettings, network)
         val mode = storedAlarm.audioMode
 
@@ -771,16 +788,17 @@ class AlarmCoordinator(
         }
 
         val job = scope.launch {
-            val mediaUrl = mediaServer.startFor(storedAlarm.ringtoneUri)
-            val ringEvent = buildEvent(
-                type = AlarmEventType.RING,
-                session = initialSession,
-                snoozeUntil = null,
-                reason = null,
-                mediaUrl = mediaUrl
-            )
-            val stateSnapshot = buildStateSnapshot(now)
-            val result = haBridge.runRingHandshake(curSettings, ringEvent, stateSnapshot, curSettings.ackTimeoutMs)
+            val mediaUrl = bestEffort("Starting the ringtone server") { mediaServer.startFor(storedAlarm.ringtoneUri) }
+            val result = bestEffort("Home Assistant handshake") {
+                val ringEvent = buildEvent(
+                    type = AlarmEventType.RING,
+                    session = initialSession,
+                    snoozeUntil = null,
+                    reason = null,
+                    mediaUrl = mediaUrl
+                )
+                haBridge.runRingHandshake(curSettings, ringEvent, buildStateSnapshot(now), curSettings.ackTimeoutMs)
+            } ?: HandshakeResult.BrokerUnreachable("handshake failed")
             when (result) {
                 is HandshakeResult.Acked -> {
                     stateMutex.withLock {
@@ -833,13 +851,15 @@ class AlarmCoordinator(
             _activeSession.value = null
         }
 
-        repository.updateRuntimeState(
-            repository.runtimeState.value.copy(
-                snoozeAlarmId = session.alarmId,
-                snoozeUntil = snoozeUntil,
-                snoozeCount = newSnoozeCount
+        bestEffort("Saving the snooze") {
+            repository.updateRuntimeState(
+                repository.runtimeState.value.copy(
+                    snoozeAlarmId = session.alarmId,
+                    snoozeUntil = snoozeUntil,
+                    snoozeCount = newSnoozeCount
+                )
             )
-        )
+        }
         scheduler.scheduleSnooze(session.alarmId, snoozeUntil)
 
         if (!canReachMqtt(curSettings, healthChecker.networkType())) {
@@ -881,7 +901,7 @@ class AlarmCoordinator(
             snoozeUntil = null,
             snoozeCount = 0
         )
-        repository.updateRuntimeState(clearedRuntime)
+        bestEffort("Clearing the snooze") { repository.updateRuntimeState(clearedRuntime) }
 
         if (session != null) {
             val currentAlarms = repository.alarms.value
@@ -890,7 +910,7 @@ class AlarmCoordinator(
                 val updated = currentAlarms.map {
                     if (it.id == matched.id) it.copy(enabled = false) else it
                 }
-                repository.saveAlarms(updated)
+                bestEffort("Disabling the one-time alarm") { repository.saveAlarms(updated) }
                 scheduler.cancelAlarm(matched.id)
             } else {
                 scheduler.rescheduleAll(repository.alarms.value, clearedRuntime, now)

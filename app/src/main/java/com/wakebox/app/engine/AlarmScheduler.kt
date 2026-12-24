@@ -37,6 +37,22 @@ interface AlarmScheduler {
     }
 }
 
+/**
+ * Without the exact-alarm permission the exact APIs throw SecurityException. A late alarm is
+ * better than a crash, so fall back to an inexact one.
+ */
+internal fun armExactOrInexact(canExact: Boolean, exact: () -> Unit, inexact: () -> Unit) {
+    if (canExact) {
+        try {
+            exact()
+            return
+        } catch (_: SecurityException) {
+            // Permission revoked between the check and the call.
+        }
+    }
+    inexact()
+}
+
 class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
 
     private val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
@@ -67,11 +83,11 @@ class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
         // Timers deliberately avoid setAlarmClock() so they never show up as the system
         // "next alarm" (which other apps, e.g. the HA Companion next_alarm sensor, read).
         // setExactAndAllowWhileIdle still fires on time in Doze for exact-alarm apps.
-        if (canScheduleExact()) {
-            alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, fireIntent)
-        } else {
-            alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, fireIntent)
-        }
+        armExactOrInexact(
+            canExact = canScheduleExact(),
+            exact = { alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, fireIntent) },
+            inexact = { alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, fireIntent) }
+        )
     }
 
     override fun cancelTimer(timerId: String) {
@@ -154,7 +170,11 @@ class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
         val info = AlarmManager.AlarmClockInfo(triggerMillis, showIntent)
-        alarmManager.setAlarmClock(info, fireIntent)
+        armExactOrInexact(
+            canExact = canScheduleExact(),
+            exact = { alarmManager.setAlarmClock(info, fireIntent) },
+            inexact = { alarmManager.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMillis, fireIntent) }
+        )
     }
 
     private fun buildFirePendingIntent(

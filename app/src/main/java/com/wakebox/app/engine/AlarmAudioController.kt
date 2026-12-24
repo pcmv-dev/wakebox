@@ -60,9 +60,17 @@ class AndroidAlarmAudioController(private val context: Context) : AlarmAudioCont
             playing = false
             return
         }
-        mp.isLooping = true
-        mp.setVolume(1.0f, 1.0f)
-        mp.start()
+        val started = runCatching {
+            mp.isLooping = true
+            mp.setVolume(1.0f, 1.0f)
+            mp.start()
+        }.isSuccess
+        if (!started) {
+            runCatching { mp.release() }
+            startVibration()
+            playing = false
+            return
+        }
         player = mp
         playing = true
         activeUri = ringtoneUri

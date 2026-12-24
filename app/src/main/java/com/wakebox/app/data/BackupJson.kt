@@ -33,13 +33,38 @@ object BackupJson {
 
     fun decodeBackup(rawJson: String, defaultDeviceId: String): Result<WakeBoxBackup> = runCatching {
         val root = JSONObject(rawJson)
+        // Check everything before returning: importing replaces all current alarms and timers.
+        val version = root.optInt("format_version", BACKUP_FORMAT_VERSION)
+        require(version <= BACKUP_FORMAT_VERSION) { "This backup is from a newer version of WakeBox" }
+        val alarmsArr = root.optJSONArray("alarms") ?: error("Missing 'alarms' list in backup")
+        val timersArr = root.optJSONArray("timers") ?: error("Missing 'timers' list in backup")
+        requireValidAlarms(alarmsArr)
+        requireUniqueIds(timersArr, "timer")
         val settingsObj = root.optJSONObject("settings") ?: error("Missing 'settings' object in backup")
         val settings = decodeSettingsObj(settingsObj, defaultDeviceId)
-        val alarms = root.optJSONArray("alarms")?.let(::decodeAlarmsArray) ?: emptyList()
+        val alarms = decodeAlarmsArray(alarmsArr)
         // Reset running/paused countdowns on import so stale timestamps from another device never fire.
-        val timers = (root.optJSONArray("timers")?.let(::decodeTimersArray) ?: emptyList())
+        val timers = decodeTimersArray(timersArr)
             .map { it.copy(endsAt = null, pausedRemainingSeconds = null) }
         WakeBoxBackup(settings = settings, alarms = alarms, timers = timers)
+    }
+
+    private fun requireValidAlarms(arr: JSONArray) {
+        requireUniqueIds(arr, "alarm")
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            require(o.getInt("hour") in 0..23 && o.getInt("minute") in 0..59) {
+                "Alarm ${i + 1} has an invalid time"
+            }
+        }
+    }
+
+    private fun requireUniqueIds(arr: JSONArray, kind: String) {
+        val seen = HashSet<String>()
+        for (i in 0 until arr.length()) {
+            val id = arr.getJSONObject(i).getString("id")
+            require(id.isNotBlank() && seen.add(id)) { "Backup has a blank or repeated $kind id" }
+        }
     }
 
     fun encodeAlarmsArray(alarms: List<Alarm>): JSONArray = JSONArray().apply {
@@ -63,7 +88,7 @@ object BackupJson {
         }
     }
 
-    fun decodeAlarmsArray(arr: JSONArray): List<Alarm> = buildList {
+    fun decodeAlarmsArray(arr: JSONArray): List<Alarm> = buildList<Alarm> {
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
             val daysArr = o.optJSONArray("daysOfWeek") ?: JSONArray()
@@ -88,26 +113,30 @@ object BackupJson {
             } else {
                 o.optLong("skippedTriggerEpochMillis").takeIf { it > 0L }
             }
+            // A stored bad time (from an older import) is clamped and switched off rather than crashing.
+            val hour = o.getInt("hour")
+            val minute = o.getInt("minute")
+            val validTime = hour in 0..23 && minute in 0..59
             add(
                 Alarm(
                     id = o.getString("id"),
-                    hour = o.getInt("hour"),
-                    minute = o.getInt("minute"),
+                    hour = hour.coerceIn(0, 23),
+                    minute = minute.coerceIn(0, 59),
                     label = o.optString("label", "Alarm"),
-                    enabled = o.optBoolean("enabled", true),
+                    enabled = validTime && o.optBoolean("enabled", true),
                     daysOfWeek = days,
                     haEnabled = haEnabled,
                     exposeHaSensor = o.optBoolean("exposeHaSensor", haEnabled),
                     audioMode = audioMode,
                     ringtoneUri = ringtoneUri,
                     ringtoneTitle = o.optString("ringtoneTitle", "Default Alarm"),
-                    snoozeMinutes = o.optInt("snoozeMinutes", 9),
-                    escalationMinutes = o.optInt("escalationMinutes", 3),
+                    snoozeMinutes = o.optInt("snoozeMinutes", 9).coerceIn(1, 60),
+                    escalationMinutes = o.optInt("escalationMinutes", 3).coerceIn(1, 30),
                     skippedTriggerEpochMillis = skippedMillis
                 )
             )
         }
-    }
+    }.distinctBy { it.id }
 
     fun encodeTimersArray(timers: List<WakeTimer>): JSONArray = JSONArray().apply {
         timers.forEach { t ->
@@ -128,7 +157,7 @@ object BackupJson {
         }
     }
 
-    fun decodeTimersArray(arr: JSONArray): List<WakeTimer> = buildList {
+    fun decodeTimersArray(arr: JSONArray): List<WakeTimer> = buildList<WakeTimer> {
         for (i in 0 until arr.length()) {
             val o = arr.getJSONObject(i)
             val haEnabled = o.optBoolean("haEnabled", true)
@@ -136,7 +165,8 @@ object BackupJson {
                 WakeTimer(
                     id = o.getString("id"),
                     label = o.optString("label", "Timer"),
-                    durationSeconds = o.optLong("durationSeconds", 30 * 60L),
+                    durationSeconds = o.optLong("durationSeconds", 30 * 60L)
+                        .coerceIn(WakeTimer.MIN_DURATION_SECONDS, WakeTimer.MAX_DURATION_SECONDS),
                     endsAt = if (o.isNull("endsAt")) null else runCatching { ZonedDateTime.parse(o.getString("endsAt")) }.getOrNull(),
                     pausedRemainingSeconds = if (!o.has("pausedRemainingSeconds") || o.isNull("pausedRemainingSeconds")) null else o.getLong("pausedRemainingSeconds"),
                     haEnabled = haEnabled,
@@ -144,12 +174,12 @@ object BackupJson {
                     audioMode = AlarmAudioMode.fromWire(o.optString("audioMode")),
                     ringtoneUri = if (!o.has("ringtoneUri") || o.isNull("ringtoneUri")) null else o.optString("ringtoneUri"),
                     ringtoneTitle = o.optString("ringtoneTitle", "Default Alarm"),
-                    snoozeMinutes = o.optInt("snoozeMinutes", 5),
-                    escalationMinutes = o.optInt("escalationMinutes", 3)
+                    snoozeMinutes = o.optInt("snoozeMinutes", 5).coerceIn(1, 60),
+                    escalationMinutes = o.optInt("escalationMinutes", 3).coerceIn(1, 30)
                 )
             )
         }
-    }
+    }.distinctBy { it.id }
 
     fun encodeSettingsObj(settings: WakeBoxSettings): JSONObject = JSONObject().apply {
         put("brokerHost", settings.brokerHost)

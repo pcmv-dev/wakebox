@@ -99,8 +99,9 @@ class WakeBoxStore(context: Context) : WakeBoxRepository {
                 put("publishedExposedSlugs", JSONArray(runtimeState.publishedExposedSlugs.sorted()))
                 put("publishedTimerSlugs", JSONArray(runtimeState.publishedTimerSlugs.sorted()))
             }
-            writeAtomic(runtimeFile, obj.toString())
+            // Memory first: a failed write must not make the next reschedule drop a pending snooze.
             _runtimeState.value = runtimeState
+            writeAtomic(runtimeFile, obj.toString())
         }
     }
 
