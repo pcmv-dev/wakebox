@@ -788,6 +788,14 @@ class AlarmCoordinator(
         }
 
         val job = scope.launch {
+            // Runs from the start of the ring: a stalled network must not hold back the sound.
+            // The fallback gets its own coroutine so cancelling the watchdog cannot cut off its publish.
+            val watchdog = launch {
+                delay(curSettings.ackTimeoutMs + HANDSHAKE_GRACE_MS)
+                scope.launch {
+                    triggerLocalFallback(eventId, "ack_timeout", curSettings, publishToBroker = true)
+                }
+            }
             val mediaUrl = bestEffort("Starting the ringtone server") { mediaServer.startFor(storedAlarm.ringtoneUri) }
             val result = bestEffort("Home Assistant handshake") {
                 val ringEvent = buildEvent(
@@ -799,6 +807,7 @@ class AlarmCoordinator(
                 )
                 haBridge.runRingHandshake(curSettings, ringEvent, buildStateSnapshot(now), curSettings.ackTimeoutMs)
             } ?: HandshakeResult.BrokerUnreachable("handshake failed")
+            watchdog.cancel()
             when (result) {
                 is HandshakeResult.Acked -> {
                     stateMutex.withLock {
@@ -974,6 +983,8 @@ class AlarmCoordinator(
         stateMutex.withLock {
             val cur = _activeSession.value
             if (cur == null || cur.eventId != eventId) return
+            // Already ringing locally: a late handshake result must not restart or downgrade it.
+            if (cur.ringState == RingState.FALLBACK_RINGING || cur.ringState == RingState.ESCALATING) return
             mediaServer.stop()
             if (cur.audioMode == AlarmAudioMode.SILENT_VIBRATE_ONLY) {
                 audioController.startVibrateOnly()
@@ -1107,6 +1118,7 @@ class AlarmCoordinator(
 
     companion object {
         const val LATE_WAKE_THRESHOLD_SECONDS = 120L
+        const val HANDSHAKE_GRACE_MS = 2_000L
         const val TEST_RING_ID = "alarm_test_ring"
     }
 }

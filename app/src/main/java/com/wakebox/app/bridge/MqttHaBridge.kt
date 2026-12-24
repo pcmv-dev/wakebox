@@ -318,6 +318,8 @@ class MqttHaBridge : HaBridge {
             }
         }
         client.connect(options)
+        // Paho waits forever by default. Set after connect, which has its own timeout.
+        client.timeToWait = OPERATION_TIMEOUT_MS
         return client
     }
 
@@ -349,5 +351,6 @@ class MqttHaBridge : HaBridge {
 
     companion object {
         private const val CONNECT_TIMEOUT_SECONDS = 3
+        private const val OPERATION_TIMEOUT_MS = 2_000L
     }
 }

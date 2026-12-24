@@ -21,6 +21,7 @@ import com.wakebox.app.model.StateSnapshotPayload
 import com.wakebox.app.model.TimerStatus
 import com.wakebox.app.model.WakeBoxSettings
 import com.wakebox.app.model.WakeTimer
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -674,6 +675,73 @@ class AlarmCoordinatorTest {
         assertTrue(audio.isPlaying())
 
         coordinator.dismiss("user_swipe")
+        assertFalse(audio.isPlaying())
+        assertNull(coordinator.activeSession.value)
+    }
+
+    /** A bridge whose handshake hangs, like a publish on dropped Wi-Fi, until the test completes it. */
+    private class StalledBridge(
+        val fake: FakeHaBridge = FakeHaBridge(HandshakeResult.TimedOut)
+    ) : HaBridge by fake {
+        val result = CompletableDeferred<HandshakeResult>()
+        override suspend fun runRingHandshake(
+            settings: WakeBoxSettings,
+            ringEvent: AlarmEventPayload,
+            statePayload: StateSnapshotPayload,
+            ackTimeoutMs: Long
+        ): HandshakeResult = result.await()
+    }
+
+    private val haAlarm = Alarm(
+        id = "work",
+        hour = 5,
+        minute = 30,
+        haEnabled = true,
+        audioMode = AlarmAudioMode.HA_REMOTE_WITH_FALLBACK
+    )
+
+    @Test
+    fun `stalled handshake falls back on the deadline and a late failure does not repeat it`() = runTest {
+        val audio = FakeAudioController()
+        val bridge = StalledBridge()
+        val coordinator = AlarmCoordinator(
+            FakeRepo(listOf(haAlarm), configuredSettings), FakeScheduler(), audio, bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+        val deadline = configuredSettings.ackTimeoutMs + AlarmCoordinator.HANDSHAKE_GRACE_MS
+
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        advanceTimeBy(deadline - 1)
+        runCurrent()
+        assertFalse(audio.isPlaying())
+
+        advanceTimeBy(2)
+        runCurrent()
+        assertTrue(audio.isPlaying())
+        assertEquals(RingState.FALLBACK_RINGING, coordinator.activeSession.value?.ringState)
+
+        bridge.result.complete(HandshakeResult.TimedOut)
+        runCurrent()
+        assertEquals(1, bridge.fake.publishedEvents.count { it.eventType == AlarmEventType.FALLBACK })
+
+        coordinator.dismiss()
+    }
+
+    @Test
+    fun `dismiss before the deadline keeps the phone silent`() = runTest {
+        val audio = FakeAudioController()
+        val bridge = StalledBridge()
+        val coordinator = AlarmCoordinator(
+            FakeRepo(listOf(haAlarm), configuredSettings), FakeScheduler(), audio, bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        coordinator.onAlarmFired("work", isSnooze = false, scheduledAtMillis = fixedInstant.toEpochMilli())
+        runCurrent()
+        coordinator.dismiss()
+        advanceTimeBy(60_000L)
+        runCurrent()
+
         assertFalse(audio.isPlaying())
         assertNull(coordinator.activeSession.value)
     }

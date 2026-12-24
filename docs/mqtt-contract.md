@@ -474,6 +474,8 @@ sequenceDiagram
 | :--- | :--- | :--- |
 | `MQTT_CONNECT_TIMEOUT_MS` | `2500` | Fast-fail if broker unreachable on LAN |
 | `ACK_WAIT_TIMEOUT_MS` | `8000` | Covers 2–5 s Google Cast wake/buffer + margin |
+| `HANDSHAKE_DEADLINE_MS` | `ACK_WAIT_TIMEOUT_MS` + `2000` | Counted from the start of the ring; local audio starts by then even if the network stalls |
+| `MQTT_OPERATION_TIMEOUT_MS` | `2000` | Limit on each publish / subscribe |
 | `HA_CAST_PLAYING_TIMEOUT_S` | `6` | HA aborts Cast wait & sends NACK `nest_failed` at 6 s so phone falls back cleanly before 8 s |
 | `DISMISS_PUBLISH_RETRY_MS` | `10000` | Retry QoS 1 dismiss/snooze publish on a brief Wi-Fi blip |
 | `HEARTBEAT_INTERVAL_HOURS` | `2` | `WorkManager` periodic health publish (HA alerts if stale > 6 h or `permission_health` turns `on`) |
