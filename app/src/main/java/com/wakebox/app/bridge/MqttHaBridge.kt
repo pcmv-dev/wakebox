@@ -325,8 +325,16 @@ class MqttHaBridge : HaBridge {
                 password = settings.password.toCharArray()
             }
         }
-        client.connect(options)
-        // Paho waits forever by default. Set after connect, which has its own timeout.
+        // Paho waits forever by default. connectionTimeout only covers opening the socket, not a
+        // broker that accepts it and never replies.
+        client.timeToWait = CONNECT_TIMEOUT_SECONDS * 1_000L
+        try {
+            client.connect(options)
+        } catch (t: Throwable) {
+            runCatching { client.disconnectForcibly(0, 250) }
+            runCatching { client.close(true) }
+            throw t
+        }
         client.timeToWait = OPERATION_TIMEOUT_MS
         return client
     }
