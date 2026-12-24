@@ -3,11 +3,13 @@ package com.wakebox.app.ui.ringing
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -17,25 +19,27 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.LastBaseline
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wakebox.app.contract.RingingUiState
 import com.wakebox.app.model.ActiveRingingSession
-import com.wakebox.app.model.AlarmAudioMode
 import com.wakebox.app.model.AudioSource
 import com.wakebox.app.model.RingKind
-import com.wakebox.app.model.RingState
 import com.wakebox.app.ui.components.WbChip
 import com.wakebox.app.ui.formatCountdown
+import com.wakebox.app.ui.ringingStatus
 import com.wakebox.app.ui.theme.Wb
-import kotlinx.coroutines.delay
 import java.time.Duration
 import java.time.LocalTime
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.delay
 
 @Composable
 fun RingingScreen(
@@ -54,10 +58,12 @@ fun RingingScreen(
 
     val mainPattern = if (state.use24HourFormat) "HH:mm" else "hh:mm"
     val mainText = now.format(DateTimeFormatter.ofPattern(mainPattern, Locale.US))
-    val extras = buildList {
-        if (state.showSeconds) add(now.format(DateTimeFormatter.ofPattern(":ss", Locale.US)))
-        if (!state.use24HourFormat) add(now.format(DateTimeFormatter.ofPattern("a", Locale.US)))
-    }.joinToString("  ")
+    val amPm = if (state.use24HourFormat) null else now.format(DateTimeFormatter.ofPattern("a", Locale.US))
+    val seconds = if (state.showSeconds) now.format(DateTimeFormatter.ofPattern("ss", Locale.US)) else null
+    // Sized in dp so a large system font cannot push the clock off the screen.
+    val density = LocalDensity.current
+    val clockSize = with(density) { 92.dp.toSp() }
+    val sideSize = with(density) { 28.dp.toSp() }
 
     Column(
         modifier = Modifier
@@ -68,32 +74,44 @@ fun RingingScreen(
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Spacer(Modifier.height(56.dp))
-            Text("♪", color = Wb.Text, fontSize = 32.sp)
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(24.dp))
+            PulsingNote(active = session != null && session.audioSource != AudioSource.NONE)
+            val status = ringingStatus(session)
             Text(
-                text = sourceText(session),
+                text = status.title,
                 color = Wb.Text,
                 fontSize = 15.sp,
                 textAlign = TextAlign.Center
             )
-            session?.handshakeNote?.takeIf { it.isNotBlank() }?.let { note ->
+            status.detail?.let { detail ->
                 Spacer(Modifier.height(4.dp))
-                Text(note, color = Wb.Warn, fontSize = 13.sp, textAlign = TextAlign.Center)
+                Text(
+                    detail,
+                    color = if (status.warning) Wb.Warn else Wb.TextSecondary,
+                    fontSize = 13.sp,
+                    textAlign = TextAlign.Center
+                )
             }
         }
 
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = mainText,
-                color = Wb.Text,
-                fontSize = 92.sp,
-                fontWeight = FontWeight.Medium,
-                letterSpacing = (-2).sp,
-                maxLines = 1
-            )
-            if (extras.isNotEmpty()) {
-                Text(text = extras, color = Wb.TextSecondary, fontSize = 22.sp)
+            Row {
+                RollingText(
+                    text = mainText,
+                    color = Wb.Text,
+                    style = TextStyle(fontSize = clockSize, fontWeight = FontWeight.Medium, letterSpacing = (-2).sp),
+                    modifier = Modifier.alignByBaseline()
+                )
+                if (amPm != null || seconds != null) {
+                    Spacer(Modifier.width(8.dp))
+                    // AM/PM over seconds, with the seconds sitting on the clock's baseline.
+                    Column(modifier = Modifier.alignBy(LastBaseline)) {
+                        amPm?.let { Text(it, color = Wb.TextSecondary, fontSize = sideSize) }
+                        seconds?.let {
+                            RollingText(it, TextStyle(fontSize = sideSize), Wb.Accent)
+                        }
+                    }
+                }
             }
             Spacer(Modifier.height(56.dp))
             if (session?.kind == RingKind.TIMER) {
@@ -115,7 +133,7 @@ fun RingingScreen(
                     fontSize = 18.sp
                 )
             }
-            statusLine(session)?.let {
+            snoozeLine(session)?.let {
                 Spacer(Modifier.height(6.dp))
                 Text(it, color = Wb.TextSecondary, fontSize = 14.sp)
             }
@@ -141,23 +159,7 @@ fun RingingScreen(
 
 private fun ActiveRingingSession.label(): String = alarmLabel.ifBlank { "Alarm" }
 
-private fun sourceText(session: ActiveRingingSession?): String = when {
-    session == null -> "WakeBox"
-    session.audioSource == AudioSource.BOTH -> "Playing on Home Assistant speaker and this phone"
-    session.audioSource == AudioSource.HA_REMOTE -> "Playing on Home Assistant speaker"
-    session.audioSource == AudioSource.PHONE_LOCAL ->
-        if (session.ringState == RingState.FALLBACK_RINGING) "Phone fallback is ringing" else "Playing on this phone"
-    session.audioMode == AlarmAudioMode.SILENT_VIBRATE_ONLY -> "Vibrating"
-    else -> "Waiting for Home Assistant…"
-}
-
-private fun statusLine(session: ActiveRingingSession?): String? {
-    if (session == null) return null
-    val parts = buildList {
-        if (session.ringState == RingState.ESCALATING) add("Escalated to full volume")
-        if (session.snoozeCount > 0) {
-            add("Snoozed ${session.snoozeCount} ${if (session.snoozeCount == 1) "time" else "times"}")
-        }
-    }
-    return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+private fun snoozeLine(session: ActiveRingingSession?): String? {
+    val count = session?.snoozeCount ?: 0
+    return if (count > 0) "Snoozed $count ${if (count == 1) "time" else "times"}" else null
 }

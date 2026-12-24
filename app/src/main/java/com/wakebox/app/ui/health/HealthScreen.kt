@@ -29,9 +29,11 @@ import androidx.core.content.ContextCompat
 import com.wakebox.app.contract.MainUiState
 import com.wakebox.app.contract.WakeBoxActions
 import com.wakebox.app.model.NetworkType
+import com.wakebox.app.ui.HealthCheck
 import com.wakebox.app.ui.components.PageTitle
 import com.wakebox.app.ui.components.TonalButton
 import com.wakebox.app.ui.components.WbCard
+import com.wakebox.app.ui.healthIssues
 import com.wakebox.app.ui.theme.Wb
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -43,7 +45,9 @@ fun HealthScreen(state: MainUiState, actions: WakeBoxActions) {
     ) { actions.refreshHealth() }
 
     val p = state.permissions
-    val problems = listOf(p.exactAlarm, p.fullScreenIntent, p.notifications, p.batteryOptExempt).count { !it }
+    val issues = healthIssues(p).associateBy { it.check }
+    val problems = issues.size
+    fun badText(check: HealthCheck) = issues[check]?.let { "${it.problem} ${it.fix}" }.orEmpty()
 
     Column(
         modifier = Modifier
@@ -74,7 +78,7 @@ fun HealthScreen(state: MainUiState, actions: WakeBoxActions) {
             title = "Exact alarms",
             ok = p.exactAlarm,
             okText = "Allowed",
-            badText = "Not allowed. Alarms can fire late."
+            badText = badText(HealthCheck.EXACT_ALARMS)
         ) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 context.startActivity(
@@ -86,7 +90,7 @@ fun HealthScreen(state: MainUiState, actions: WakeBoxActions) {
             title = "Full-screen alarm",
             ok = p.fullScreenIntent,
             okText = "Allowed",
-            badText = "Not allowed. The alarm can't take over the lock screen."
+            badText = badText(HealthCheck.FULL_SCREEN)
         ) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 context.startActivity(
@@ -98,7 +102,7 @@ fun HealthScreen(state: MainUiState, actions: WakeBoxActions) {
             title = "Notifications",
             ok = p.notifications,
             okText = "Allowed",
-            badText = "Blocked. Return, Snooze and Dismiss actions won't show."
+            badText = badText(HealthCheck.NOTIFICATIONS)
         ) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
@@ -117,7 +121,7 @@ fun HealthScreen(state: MainUiState, actions: WakeBoxActions) {
             title = "Battery optimization",
             ok = p.batteryOptExempt,
             okText = "Unrestricted",
-            badText = "Restricted. Your phone may delay alarms."
+            badText = badText(HealthCheck.BATTERY)
         ) {
             context.startActivity(
                 Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))

@@ -4,6 +4,13 @@ import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.viewModels
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -38,8 +45,8 @@ import com.wakebox.app.ui.components.AlarmGlyph
 import com.wakebox.app.ui.components.TimerGlyph
 import com.wakebox.app.ui.health.HealthScreen
 import com.wakebox.app.ui.settings.SettingsScreen
-import com.wakebox.app.ui.theme.Wb
 import com.wakebox.app.ui.theme.WakeBoxTheme
+import com.wakebox.app.ui.theme.Wb
 import com.wakebox.app.ui.timers.TimerEditorScreen
 import com.wakebox.app.ui.timers.TimersScreen
 import java.time.DayOfWeek
@@ -82,84 +89,94 @@ private fun WakeBoxApp(state: MainUiState, actions: WakeBoxActions) {
     var editing by remember { mutableStateOf<Alarm?>(null) }
     var editingTimer by remember { mutableStateOf<WakeTimer?>(null) }
 
-    val alarmBeingEdited = editing
-    if (alarmBeingEdited != null) {
-        AlarmEditorScreen(
-            initial = alarmBeingEdited,
-            existingAlarms = state.alarms.map { it.alarm },
-            settings = state.settings,
-            actions = actions,
-            onClose = { editing = null }
-        )
-        return
-    }
-
-    val timerBeingEdited = editingTimer
-    if (timerBeingEdited != null) {
-        TimerEditorScreen(
-            initial = timerBeingEdited,
-            existingTimers = state.timers.map { it.timer },
-            settings = state.settings,
-            actions = actions,
-            onClose = { editingTimer = null }
-        )
-        return
-    }
-
-    Scaffold(
-        containerColor = Wb.Bg,
-        bottomBar = {
-            NavigationBar(containerColor = Wb.NavBar) {
-                Tab.entries.forEachIndexed { index, tab ->
-                    NavigationBarItem(
-                        selected = tabIndex == index,
-                        onClick = { tabIndex = index },
-                        label = { Text(tab.label) },
-                        icon = {
-                            when (tab) {
-                                Tab.ALARMS -> AlarmGlyph(
-                                    color = if (tabIndex == index) Wb.Accent else Wb.TextSecondary
+    AnimatedContent(
+        targetState = editing ?: editingTimer ?: Unit,
+        contentKey = { it::class },
+        transitionSpec = {
+            // The editor rises over the list and drops away again.
+            if (targetState != Unit) {
+                (slideInVertically { it / 6 } + fadeIn()) togetherWith fadeOut()
+            } else {
+                fadeIn() togetherWith (slideOutVertically { it / 6 } + fadeOut())
+            }
+        },
+        label = "screen"
+    ) { screen ->
+        when (screen) {
+            is Alarm -> AlarmEditorScreen(
+                initial = screen,
+                existingAlarms = state.alarms.map { it.alarm },
+                settings = state.settings,
+                actions = actions,
+                onClose = { editing = null }
+            )
+            is WakeTimer -> TimerEditorScreen(
+                initial = screen,
+                existingTimers = state.timers.map { it.timer },
+                settings = state.settings,
+                actions = actions,
+                onClose = { editingTimer = null }
+            )
+            else ->
+                Scaffold(
+                    containerColor = Wb.Bg,
+                    bottomBar = {
+                        NavigationBar(containerColor = Wb.NavBar) {
+                            Tab.entries.forEachIndexed { index, tab ->
+                                NavigationBarItem(
+                                    selected = tabIndex == index,
+                                    onClick = { tabIndex = index },
+                                    label = { Text(tab.label) },
+                                    icon = {
+                                        when (tab) {
+                                            Tab.ALARMS -> AlarmGlyph(
+                                                color = if (tabIndex == index) Wb.Accent else Wb.TextSecondary
+                                            )
+                                            Tab.TIMERS -> TimerGlyph(
+                                                color = if (tabIndex == index) Wb.Accent else Wb.TextSecondary
+                                            )
+                                            Tab.HEALTH -> BadgedBox(badge = {
+                                                if (!state.permissions.permissionsOk) Badge(containerColor = Wb.Bad)
+                                            }) { Icon(Icons.Default.Favorite, contentDescription = null) }
+                                            Tab.SETTINGS -> Icon(Icons.Default.Settings, contentDescription = null)
+                                        }
+                                    },
+                                    colors = NavigationBarItemDefaults.colors(
+                                        selectedIconColor = Wb.Accent,
+                                        selectedTextColor = Wb.Accent,
+                                        indicatorColor = Wb.AccentContainer,
+                                        unselectedIconColor = Wb.TextSecondary,
+                                        unselectedTextColor = Wb.TextSecondary
+                                    )
                                 )
-                                Tab.TIMERS -> TimerGlyph(
-                                    color = if (tabIndex == index) Wb.Accent else Wb.TextSecondary
-                                )
-                                Tab.HEALTH -> BadgedBox(badge = {
-                                    if (!state.permissions.permissionsOk) Badge(containerColor = Wb.Bad)
-                                }) { Icon(Icons.Default.Favorite, contentDescription = null) }
-                                Tab.SETTINGS -> Icon(Icons.Default.Settings, contentDescription = null)
                             }
-                        },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = Wb.Accent,
-                            selectedTextColor = Wb.Accent,
-                            indicatorColor = Wb.AccentContainer,
-                            unselectedIconColor = Wb.TextSecondary,
-                            unselectedTextColor = Wb.TextSecondary
-                        )
-                    )
+                        }
+                    }
+                ) { padding ->
+                    Box(modifier = Modifier.padding(padding)) {
+                        Crossfade(targetState = Tab.entries[tabIndex], label = "tab") { shown ->
+                        when (shown) {
+                            Tab.ALARMS -> AlarmsScreen(
+                                state = state,
+                                onToggle = actions::toggleAlarm,
+                                onToggleSkipNext = actions::toggleSkipNext,
+                                onDismissSnooze = actions::dismissActiveAlarm,
+                    onOpenHealth = { tabIndex = Tab.HEALTH.ordinal },
+                                onEdit = { editing = it },
+                                onNew = { editing = newAlarm(state) }
+                            )
+                            Tab.TIMERS -> TimersScreen(
+                                state = state,
+                                actions = actions,
+                                onEdit = { editingTimer = it },
+                                onNew = { editingTimer = newTimer(state) }
+                            )
+                            Tab.HEALTH -> HealthScreen(state = state, actions = actions)
+                            Tab.SETTINGS -> SettingsScreen(state = state, actions = actions)
+                        }
+                        }
+                    }
                 }
-            }
-        }
-    ) { padding ->
-        Box(modifier = Modifier.padding(padding)) {
-            when (Tab.entries[tabIndex]) {
-                Tab.ALARMS -> AlarmsScreen(
-                    state = state,
-                    onToggle = actions::toggleAlarm,
-                    onToggleSkipNext = actions::toggleSkipNext,
-                    onDismissSnooze = actions::dismissActiveAlarm,
-                    onEdit = { editing = it },
-                    onNew = { editing = newAlarm(state) }
-                )
-                Tab.TIMERS -> TimersScreen(
-                    state = state,
-                    actions = actions,
-                    onEdit = { editingTimer = it },
-                    onNew = { editingTimer = newTimer(state) }
-                )
-                Tab.HEALTH -> HealthScreen(state = state, actions = actions)
-                Tab.SETTINGS -> SettingsScreen(state = state, actions = actions)
-            }
         }
     }
 }

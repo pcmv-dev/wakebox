@@ -161,21 +161,21 @@ fun AlarmEditorScreen(
                 enabled = validationError == null,
                 onClick = {
                     actions.stopPreview()
-                    actions.upsertAlarm(
-                        initial.copy(
-                            hour = hour,
-                            minute = minute,
-                            label = label.trim(),
-                            daysOfWeek = days,
-                            haEnabled = haEnabled,
-                            exposeHaSensor = haEnabled,
-                            audioMode = audioMode,
-                            ringtoneUri = ringtoneUri,
-                            ringtoneTitle = ringtoneTitle,
-                            snoozeMinutes = snoozeMinutes.coerceIn(1, 60),
-                            escalationMinutes = escalationMinutes.coerceIn(1, 30)
-                        )
+                    val saved = initial.copy(
+                        hour = hour,
+                        minute = minute,
+                        label = label.trim(),
+                        daysOfWeek = days,
+                        haEnabled = haEnabled,
+                        exposeHaSensor = haEnabled,
+                        audioMode = audioMode,
+                        ringtoneUri = ringtoneUri,
+                        ringtoneTitle = ringtoneTitle,
+                        snoozeMinutes = snoozeMinutes.coerceIn(1, 60),
+                        escalationMinutes = escalationMinutes.coerceIn(1, 30)
                     )
+                    actions.upsertAlarm(saved)
+                    toastRingsIn(context, saved)
                     onClose()
                 }
             )

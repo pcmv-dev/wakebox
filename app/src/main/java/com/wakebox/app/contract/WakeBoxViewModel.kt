@@ -90,6 +90,7 @@ class WakeBoxViewModel(application: Application) : AndroidViewModel(application)
             },
             exposedTimerSensorCount = base.timers.count { it.haEnabled },
             nextAlarmText = summary.nextAlarm?.let { formatter.format(it) },
+            nextAlarmAt = summary.nextAlarm,
             exposedSensorCount = summary.exposedAlarms.size,
             maxExposedSensors = Alarm.MAX_EXPOSED_HA_SENSORS,
             snoozeUntilText = activeSnooze?.let { formatter.format(it) },

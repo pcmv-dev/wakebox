@@ -1,5 +1,8 @@
 package com.wakebox.app.ui.timers
 
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,11 +45,12 @@ import com.wakebox.app.ui.formatCountdown
 import com.wakebox.app.ui.formatDuration
 import com.wakebox.app.ui.shortLabel
 import com.wakebox.app.ui.theme.Wb
-import kotlinx.coroutines.delay
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun TimersScreen(
     state: MainUiState,
@@ -97,6 +101,7 @@ fun TimersScreen(
             } else {
                 items(state.timers, key = { it.timer.id }) { item ->
                     TimerCard(
+                        modifier = Modifier.animateItemPlacement(),
                         item = item,
                         now = now,
                         use24Hour = state.settings.use24HourFormat,
@@ -128,14 +133,20 @@ private fun TimerCard(
     now: ZonedDateTime,
     use24Hour: Boolean,
     actions: WakeBoxActions,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val timer = item.timer
     val status = timer.status
     val endFormatter = DateTimeFormatter.ofPattern(if (use24Hour) "HH:mm" else "h:mm a", Locale.US)
+    val container by animateColorAsState(
+        if (status == TimerStatus.RUNNING) Wb.SelectedCard else Wb.Surface,
+        label = "container"
+    )
     WbCard(
+        modifier = modifier.animateContentSize(),
         onClick = onClick,
-        container = if (status == TimerStatus.RUNNING) Wb.SelectedCard else Wb.Surface
+        container = container
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),

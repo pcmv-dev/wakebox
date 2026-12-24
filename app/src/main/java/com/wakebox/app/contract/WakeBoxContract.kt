@@ -8,6 +8,7 @@ import com.wakebox.app.model.PermissionSnapshot
 import com.wakebox.app.model.RingState
 import com.wakebox.app.model.WakeBoxSettings
 import com.wakebox.app.model.WakeTimer
+import java.time.ZonedDateTime
 
 data class TimerUiItem(
     val timer: WakeTimer,
@@ -26,6 +27,7 @@ data class MainUiState(
     val timers: List<TimerUiItem> = emptyList(),
     val exposedTimerSensorCount: Int = 0,
     val nextAlarmText: String? = null,
+    val nextAlarmAt: ZonedDateTime? = null,
     val exposedSensorCount: Int = 0,
     val maxExposedSensors: Int = Alarm.MAX_EXPOSED_HA_SENSORS,
     val snoozeUntilText: String? = null,

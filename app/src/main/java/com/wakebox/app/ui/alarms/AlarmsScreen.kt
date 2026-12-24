@@ -1,5 +1,7 @@
 package com.wakebox.app.ui.alarms
 
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -21,9 +23,15 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.wakebox.app.contract.AlarmUiItem
@@ -36,18 +44,35 @@ import com.wakebox.app.ui.components.WbChip
 import com.wakebox.app.ui.components.WbSwitch
 import com.wakebox.app.ui.daysSummary
 import com.wakebox.app.ui.formatAlarmTime
+import com.wakebox.app.ui.formatTimeUntil
+import com.wakebox.app.ui.healthIssues
 import com.wakebox.app.ui.shortLabel
 import com.wakebox.app.ui.theme.Wb
+import java.time.ZonedDateTime
+import kotlinx.coroutines.delay
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun AlarmsScreen(
     state: MainUiState,
     onToggle: (String, Boolean) -> Unit,
     onToggleSkipNext: (String) -> Unit,
     onDismissSnooze: () -> Unit,
+    onOpenHealth: () -> Unit,
     onEdit: (Alarm) -> Unit,
     onNew: () -> Unit
 ) {
+    val context = LocalContext.current
+    // Ticks on each minute so the "rings in" line stays true while the screen is open.
+    var now by remember { mutableStateOf(ZonedDateTime.now()) }
+    LaunchedEffect(state.nextAlarmAt) {
+        while (true) {
+            now = ZonedDateTime.now()
+            delay(60_000L - System.currentTimeMillis() % 60_000L)
+        }
+    }
+    val issues = healthIssues(state.permissions)
+
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
@@ -63,6 +88,23 @@ fun AlarmsScreen(
                         fontSize = 14.sp,
                         modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
                     )
+                    state.nextAlarmAt?.takeIf { it.isAfter(now) }?.let {
+                        Text("Rings in ${formatTimeUntil(now, it)}", color = Wb.Accent, fontSize = 16.sp)
+                    }
+                }
+            }
+
+            issues.firstOrNull()?.let { issue ->
+                item {
+                    WbCard(container = Wb.BadContainer, onClick = onOpenHealth) {
+                        Text(issue.problem, color = Wb.Bad, fontSize = 15.sp)
+                        Text(
+                            if (issues.size == 1) "Tap to fix" else "Tap to fix this and ${issues.size - 1} more",
+                            color = Wb.TextSecondary,
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
                 }
             }
 
@@ -103,9 +145,13 @@ fun AlarmsScreen(
             } else {
                 items(state.alarms, key = { it.alarm.id }) { item ->
                     AlarmCard(
+                        modifier = Modifier.animateItemPlacement(),
                         item = item,
                         use24Hour = state.settings.use24HourFormat,
-                        onToggle = { onToggle(item.alarm.id, it) },
+                        onToggle = { enabled ->
+                            onToggle(item.alarm.id, enabled)
+                            if (enabled) toastRingsIn(context, item.alarm.copy(enabled = true))
+                        },
                         onToggleSkipNext = { onToggleSkipNext(item.alarm.id) },
                         onClick = { onEdit(item.alarm) }
                     )
@@ -134,11 +180,13 @@ private fun AlarmCard(
     use24Hour: Boolean,
     onToggle: (Boolean) -> Unit,
     onToggleSkipNext: () -> Unit,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val alarm = item.alarm
+    val cardAlpha by animateFloatAsState(if (alarm.enabled) 1f else 0.6f, label = "cardAlpha")
     WbCard(
-        modifier = Modifier.alpha(if (alarm.enabled) 1f else 0.6f),
+        modifier = modifier.animateContentSize().alpha(cardAlpha),
         onClick = onClick
     ) {
         Row(
