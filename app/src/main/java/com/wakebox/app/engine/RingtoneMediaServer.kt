@@ -41,6 +41,7 @@ class AndroidRingtoneMediaServer(private val context: Context) : RingtoneMediaSe
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var serverSocket: ServerSocket? = null
     private var acceptJob: Job? = null
+    private val openClients = OpenClients()
     private var activePath: String = ""
     private var activeUri: String? = null
     private var activeMimeType: String = "audio/mpeg"
@@ -65,6 +66,9 @@ class AndroidRingtoneMediaServer(private val context: Context) : RingtoneMediaSe
         acceptJob = scope.launch {
             while (isActive && !socket.isClosed) {
                 val client = runCatching { socket.accept() }.getOrNull() ?: break
+                openClients.add(client)
+                // stop() may have run between accept() and add().
+                if (socket.isClosed) openClients.closeAll()
                 launch {
                     try {
                         handleClient(client)
@@ -72,6 +76,8 @@ class AndroidRingtoneMediaServer(private val context: Context) : RingtoneMediaSe
                         throw e
                     } catch (_: Exception) {
                         // Client (e.g. smart speaker) disconnected, reset, or timed out mid-stream.
+                    } finally {
+                        openClients.remove(client)
                     }
                 }
             }
@@ -85,6 +91,7 @@ class AndroidRingtoneMediaServer(private val context: Context) : RingtoneMediaSe
         acceptJob = null
         runCatching { serverSocket?.close() }
         serverSocket = null
+        openClients.closeAll()
         activePath = ""
         activeUri = null
     }

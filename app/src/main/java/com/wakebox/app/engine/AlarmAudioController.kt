@@ -159,35 +159,35 @@ class AndroidAlarmAudioController(private val context: Context) : AlarmAudioCont
     @SuppressLint("DiscouragedApi")
     private fun createMediaPlayer(attrs: AudioAttributes, ringtoneUri: String?): MediaPlayer? {
         if (!ringtoneUri.isNullOrBlank()) {
-            runCatching {
-                return MediaPlayer().apply {
-                    setAudioAttributes(attrs)
-                    setDataSource(context, Uri.parse(ringtoneUri))
-                    prepare()
-                }
-            }
+            preparedPlayer(attrs) { setDataSource(context, Uri.parse(ringtoneUri)) }?.let { return it }
         }
         val rawId = context.resources.getIdentifier("morning_alarm", "raw", context.packageName)
         if (rawId != 0) {
-            runCatching {
-                val afd = context.resources.openRawResourceFd(rawId)
-                return MediaPlayer().apply {
-                    setAudioAttributes(attrs)
+            preparedPlayer(attrs) {
+                context.resources.openRawResourceFd(rawId).use { afd ->
                     setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                    afd.close()
-                    prepare()
                 }
-            }
+            }?.let { return it }
         }
-        return runCatching {
+        return preparedPlayer(attrs) {
             val fallbackUri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
                 ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            MediaPlayer().apply {
-                setAudioAttributes(attrs)
-                setDataSource(context, fallbackUri)
-                prepare()
-            }
-        }.getOrNull()
+            setDataSource(context, fallbackUri)
+        }
+    }
+
+    /** A player that fails to load is released here; it holds native memory until then. */
+    private fun preparedPlayer(attrs: AudioAttributes, setSource: MediaPlayer.() -> Unit): MediaPlayer? {
+        val mp = runCatching { MediaPlayer() }.getOrNull() ?: return null
+        return runCatching {
+            mp.setAudioAttributes(attrs)
+            mp.setSource()
+            mp.prepare()
+            mp
+        }.getOrElse {
+            mp.release()
+            null
+        }
     }
 
     private fun startVibration() {

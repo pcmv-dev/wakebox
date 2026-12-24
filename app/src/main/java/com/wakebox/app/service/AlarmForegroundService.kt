@@ -136,6 +136,12 @@ class AlarmForegroundService : Service() {
                             body = session.handshakeNote ?: session.ringState.wireName
                         )
                     )
+                    // The wake lock times out after 10 min; renew it so a later escalation runs on
+                    // time. Bounded, so an alarm nobody answers cannot hold the CPU all day.
+                    repeat(WAKE_LOCK_RENEWALS) {
+                        delay(WAKE_LOCK_RENEW_MS)
+                        WakeLockHolder.acquire(app)
+                    }
                 } else if (hasSeenActiveSession) {
                     uiGuardJob?.cancel()
                     nm.cancel(QUIET_NOTIF_ID)
@@ -264,6 +270,8 @@ class AlarmForegroundService : Service() {
 
         private const val CHANNEL_ID_HEADS_UP = "wakebox_alarm_ringing"
         private const val CHANNEL_ID_QUIET = "wakebox_alarm_active_quiet"
+        private const val WAKE_LOCK_RENEW_MS = 5 * 60_000L
+        private const val WAKE_LOCK_RENEWALS = 11
         private const val QUIET_NOTIF_ID = 4201
         private const val HEADS_UP_NOTIF_ID = 4202
 
