@@ -42,10 +42,10 @@ class WakeBoxStore(context: Context) : WakeBoxRepository {
         File(dpsContext.filesDir, "wakebox").apply { mkdirs() }
     }
 
-    private val alarmsFile = File(storageDir, "alarms.json")
-    private val settingsFile = File(storageDir, "settings.json")
-    private val runtimeFile = File(storageDir, "runtime_state.json")
-    private val timersFile = File(storageDir, "timers.json")
+    private val alarmsFile = RecoverableFile(File(storageDir, "alarms.json"))
+    private val settingsFile = RecoverableFile(File(storageDir, "settings.json"))
+    private val runtimeFile = RecoverableFile(File(storageDir, "runtime_state.json"))
+    private val timersFile = RecoverableFile(File(storageDir, "timers.json"))
 
     private val mutex = Mutex()
 
@@ -63,28 +63,24 @@ class WakeBoxStore(context: Context) : WakeBoxRepository {
 
     override suspend fun saveTimers(timers: List<WakeTimer>) {
         mutex.withLock {
-            writeAtomic(timersFile, BackupJson.encodeTimersArray(timers).toString())
+            timersFile.write(BackupJson.encodeTimersArray(timers).toString())
             _timers.value = timers
         }
     }
 
-    private fun loadTimers(): List<WakeTimer> {
-        if (!timersFile.exists()) return emptyList()
-        return runCatching {
-            BackupJson.decodeTimersArray(JSONArray(timersFile.readText(Charsets.UTF_8)))
-        }.getOrDefault(emptyList())
-    }
+    private fun loadTimers(): List<WakeTimer> =
+        timersFile.read { BackupJson.decodeTimersArray(JSONArray(it)) } ?: emptyList()
 
     override suspend fun saveAlarms(alarms: List<Alarm>) {
         mutex.withLock {
-            writeAtomic(alarmsFile, BackupJson.encodeAlarmsArray(alarms).toString())
+            alarmsFile.write(BackupJson.encodeAlarmsArray(alarms).toString())
             _alarms.value = alarms
         }
     }
 
     override suspend fun updateSettings(settings: WakeBoxSettings) {
         mutex.withLock {
-            writeAtomic(settingsFile, BackupJson.encodeSettingsObj(settings).toString())
+            settingsFile.write(BackupJson.encodeSettingsObj(settings).toString())
             _settings.value = settings
         }
     }
@@ -101,40 +97,22 @@ class WakeBoxStore(context: Context) : WakeBoxRepository {
             }
             // Memory first: a failed write must not make the next reschedule drop a pending snooze.
             _runtimeState.value = runtimeState
-            writeAtomic(runtimeFile, obj.toString())
+            runtimeFile.write(obj.toString())
         }
     }
 
-    private fun writeAtomic(target: File, content: String) {
-        val tmp = File(target.parentFile, "${target.name}.tmp")
-        tmp.writeText(content, Charsets.UTF_8)
-        if (!tmp.renameTo(target)) {
-            target.writeText(content, Charsets.UTF_8)
-            tmp.delete()
-        }
-    }
-
-    private fun loadAlarms(): List<Alarm> {
-        if (!alarmsFile.exists()) return emptyList()
-        return runCatching {
-            BackupJson.decodeAlarmsArray(JSONArray(alarmsFile.readText(Charsets.UTF_8)))
-        }.getOrDefault(emptyList())
-    }
+    private fun loadAlarms(): List<Alarm> =
+        alarmsFile.read { BackupJson.decodeAlarmsArray(JSONArray(it)) } ?: emptyList()
 
     private fun loadSettings(): WakeBoxSettings {
         val defaultDeviceId = defaultDeviceSlug()
-        if (!settingsFile.exists()) {
-            return WakeBoxSettings(deviceId = defaultDeviceId)
-        }
-        return runCatching {
-            BackupJson.decodeSettingsObj(JSONObject(settingsFile.readText(Charsets.UTF_8)), defaultDeviceId)
-        }.getOrDefault(WakeBoxSettings(deviceId = defaultDeviceId))
+        return settingsFile.read { BackupJson.decodeSettingsObj(JSONObject(it), defaultDeviceId) }
+            ?: WakeBoxSettings(deviceId = defaultDeviceId)
     }
 
-    private fun loadRuntimeState(): RuntimeAlarmState {
-        if (!runtimeFile.exists()) return RuntimeAlarmState()
-        return runCatching {
-            val o = JSONObject(runtimeFile.readText(Charsets.UTF_8))
+    private fun loadRuntimeState(): RuntimeAlarmState =
+        runtimeFile.read {
+            val o = JSONObject(it)
             val snoozeId = if (o.isNull("snoozeAlarmId")) null else o.optString("snoozeAlarmId")
             val snoozeUntilRaw = if (o.isNull("snoozeUntil")) null else o.optString("snoozeUntil")
             val snoozeUntil = snoozeUntilRaw?.let { runCatching { ZonedDateTime.parse(it) }.getOrNull() }
@@ -165,8 +143,7 @@ class WakeBoxStore(context: Context) : WakeBoxRepository {
                 publishedExposedSlugs = publishedSlugs,
                 publishedTimerSlugs = publishedTimerSlugs
             )
-        }.getOrDefault(RuntimeAlarmState())
-    }
+        } ?: RuntimeAlarmState()
 
     private fun defaultDeviceSlug(): String =
         (Build.MODEL ?: "phone")

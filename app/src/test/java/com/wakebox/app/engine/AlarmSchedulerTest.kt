@@ -1,7 +1,10 @@
 package com.wakebox.app.engine
 
+import com.wakebox.app.model.RuntimeAlarmState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
+import java.time.ZonedDateTime
 
 class AlarmSchedulerTest {
 
@@ -16,6 +19,25 @@ class AlarmSchedulerTest {
             inexact = { calls += "inexact" }
         )
         return calls
+    }
+
+    private val now = ZonedDateTime.parse("2026-12-04T07:30:00-06:00[America/Chicago]")
+
+    private fun snoozedUntil(until: ZonedDateTime) =
+        snoozeToArm(RuntimeAlarmState(snoozeAlarmId = "work", snoozeUntil = until), now)
+
+    @Test
+    fun `pending and recently missed snoozes are armed at their original time`() {
+        for (until in listOf(now.plusMinutes(5), now, now.minusMinutes(21), now.minusMinutes(59))) {
+            assertEquals("work" to until, snoozedUntil(until))
+        }
+    }
+
+    @Test
+    fun `stale or absent snooze is not armed`() {
+        assertNull(snoozedUntil(now.minusHours(1)))
+        assertNull(snoozedUntil(now.minusDays(1)))
+        assertNull(snoozeToArm(RuntimeAlarmState(), now))
     }
 
     @Test

@@ -9,6 +9,7 @@ import com.wakebox.app.model.RuntimeAlarmState
 import com.wakebox.app.model.WakeTimer
 import com.wakebox.app.service.AlarmReceiver
 import com.wakebox.app.ui.MainActivity
+import java.time.Duration
 import java.time.ZonedDateTime
 
 interface AlarmScheduler {
@@ -51,6 +52,19 @@ internal fun armExactOrInexact(canExact: Boolean, exact: () -> Unit, inexact: ()
         }
     }
     inexact()
+}
+
+/** How long after its time a missed snooze (phone switched off) still rings. */
+internal val MISSED_SNOOZE_WINDOW: Duration = Duration.ofHours(1)
+
+/**
+ * The snooze to (re)arm, if any. One that recently expired keeps its original time: AlarmManager
+ * fires a past time immediately, and the ring is then handled as a late wake.
+ */
+internal fun snoozeToArm(state: RuntimeAlarmState, now: ZonedDateTime): Pair<String, ZonedDateTime>? {
+    val id = state.snoozeAlarmId ?: return null
+    val until = state.snoozeUntil ?: return null
+    return if (until.isAfter(now.minus(MISSED_SNOOZE_WINDOW))) id to until else null
 }
 
 class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
@@ -149,10 +163,9 @@ class AndroidAlarmScheduler(private val context: Context) : AlarmScheduler {
             }
         }
 
-        val snoozeId = runtimeState.snoozeAlarmId
-        val snoozeUntil = runtimeState.snoozeUntil
-        if (snoozeId != null && snoozeUntil != null && snoozeUntil.isAfter(now)) {
-            scheduleSnooze(snoozeId, snoozeUntil)
+        val snooze = snoozeToArm(runtimeState, now)
+        if (snooze != null) {
+            scheduleSnooze(snooze.first, snooze.second)
             count++
         } else {
             cancelSnooze()
