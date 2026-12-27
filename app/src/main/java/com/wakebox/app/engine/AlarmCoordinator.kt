@@ -373,14 +373,15 @@ class AlarmCoordinator(
         val curSettings = repository.settings.value
         if (!canReachMqtt(curSettings, healthChecker.networkType())) return@withLock 0
         var count = 0
-        var changed = false
+        var batchProcessed = false
         haBridge.consumeCommands(
             settings = curSettings,
             apply = { payload, cmds ->
                 val hash = ContractJson.discoveryFingerprint(payload)
                 // Already applied if an earlier poll saved it but could not clear it.
                 if (hash != repository.runtimeState.value.appliedCommandHash) {
-                    if (editMutex.withLock { applyCommands(cmds) }) changed = true
+                    if (cmds.isNotEmpty() || payload.isNotBlank()) batchProcessed = true
+                    editMutex.withLock { applyCommands(cmds) }
                     repository.updateRuntimeState(repository.runtimeState.value.copy(appliedCommandHash = hash))
                     count += cmds.size
                 }
@@ -389,7 +390,7 @@ class AlarmCoordinator(
                 repository.updateRuntimeState(repository.runtimeState.value.copy(appliedCommandHash = null))
             }
         )
-        if (changed) syncAlarmsAndPublish()
+        if (batchProcessed) syncAlarmsAndPublish()
         count
     }
 
@@ -402,16 +403,8 @@ class AlarmCoordinator(
         var timersChanged = false
 
         for (cmd in cmds) {
-            val idx = updatedAlarms.indexOfFirst { alarm ->
-                (cmd.targetAlarmId != null && alarm.id == cmd.targetAlarmId) ||
-                    (cmd.targetSlug != null && alarm.sensorSlug() == cmd.targetSlug) ||
-                    (cmd.label != null && alarm.label.equals(cmd.label, ignoreCase = true))
-            }
-            val timerIdx = updatedTimers.indexOfFirst { timer ->
-                (cmd.targetTimerId != null && timer.id == cmd.targetTimerId) ||
-                    (cmd.targetSlug != null && timer.sensorSlug() == cmd.targetSlug) ||
-                    (cmd.label != null && timer.label.equals(cmd.label, ignoreCase = true))
-            }
+            val idx = findAlarmTarget(cmd, updatedAlarms)
+            val timerIdx = findTimerTarget(cmd, updatedTimers)
 
             when (cmd.action) {
                 "toggle_alarm" -> {
@@ -474,12 +467,12 @@ class AlarmCoordinator(
                             updatedAlarms[idx] = next
                             alarmsChanged = true
                         }
-                    } else if (cmd.hour != null && cmd.minute != null) {
+                    } else if (cmd.hour != null) {
                         val haEnabled = cmd.haEnabled ?: (cmd.targetSlug != null)
                         val newAlarm = Alarm(
                             id = cmd.targetAlarmId ?: "alarm_${UUID.randomUUID().toString().take(8)}",
                             hour = cmd.hour.coerceIn(0, 23),
-                            minute = cmd.minute.coerceIn(0, 59),
+                            minute = cmd.minute?.coerceIn(0, 59) ?: 0,
                             label = cmd.label ?: "Alarm",
                             enabled = cmd.enabled ?: true,
                             daysOfWeek = cmd.days ?: emptySet(),
@@ -575,6 +568,37 @@ class AlarmCoordinator(
             timerNotifier.sync(updatedTimers)
         }
         return alarmsChanged || timersChanged
+    }
+
+    /**
+     * Resolves the alarm a command edits. The target id wins; otherwise the target slug;
+     * the label is only used when the command carries neither an id nor a slug.
+     */
+    private fun findAlarmTarget(cmd: RemoteAlarmCommand, alarms: List<Alarm>): Int {
+        if (cmd.targetAlarmId != null) {
+            val byId = alarms.indexOfFirst { it.id == cmd.targetAlarmId }
+            if (byId >= 0) return byId
+            val slug = cmd.targetSlug
+            return if (slug != null) alarms.indexOfFirst { it.sensorSlug() == slug } else -1
+        }
+        val slug = cmd.targetSlug
+        if (slug != null) return alarms.indexOfFirst { it.sensorSlug() == slug }
+        val label = cmd.label ?: return -1
+        return alarms.indexOfFirst { it.label.equals(label, ignoreCase = true) }
+    }
+
+    /** Same precedence as [findAlarmTarget], for timers. */
+    private fun findTimerTarget(cmd: RemoteAlarmCommand, timers: List<WakeTimer>): Int {
+        if (cmd.targetTimerId != null) {
+            val byId = timers.indexOfFirst { it.id == cmd.targetTimerId }
+            if (byId >= 0) return byId
+            val slug = cmd.targetSlug
+            return if (slug != null) timers.indexOfFirst { it.sensorSlug() == slug } else -1
+        }
+        val slug = cmd.targetSlug
+        if (slug != null) return timers.indexOfFirst { it.sensorSlug() == slug }
+        val label = cmd.label ?: return -1
+        return timers.indexOfFirst { it.label.equals(label, ignoreCase = true) }
     }
 
     suspend fun syncAlarmsAndPublish(): Result<Unit> {

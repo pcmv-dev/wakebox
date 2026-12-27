@@ -901,6 +901,178 @@ class AlarmCoordinatorTest {
     }
 
     @Test
+    fun `alarm command prefers the target id over slug and label`() = runTest {
+        val evening = Alarm(id = "b", hour = 6, minute = 0, label = "Evening")
+        val morning = Alarm(id = "a", hour = 7, minute = 0, label = "Morning")
+        val repo = FakeRepo(listOf(evening, morning), configuredSettings)
+        val bridge = FakeHaBridge(HandshakeResult.TimedOut)
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+        bridge.pendingCommands += RemoteAlarmCommand(
+            commandId = "c1",
+            action = "toggle_alarm",
+            targetAlarmId = "a",
+            targetSlug = "evening",
+            label = "Morning",
+            enabled = false
+        )
+
+        assertEquals(1, coordinator.pullAndApplyRemoteCommands())
+
+        assertEquals(listOf(true, false), repo.alarms.value.map { it.enabled })
+    }
+
+    @Test
+    fun `alarm command prefers the slug over the label and never falls back to the label on a wrong slug`() = runTest {
+        val morning = Alarm(id = "a", hour = 6, minute = 0, label = "Morning Alarm")
+        val evening = Alarm(id = "b", hour = 7, minute = 0, label = "Evening")
+        val repo = FakeRepo(listOf(morning, evening), configuredSettings)
+        val bridge = FakeHaBridge(HandshakeResult.TimedOut)
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        bridge.pendingCommands += RemoteAlarmCommand(
+            commandId = "c1",
+            action = "toggle_alarm",
+            targetSlug = "evening",
+            label = "Morning Alarm",
+            enabled = false
+        )
+        assertEquals(1, coordinator.pullAndApplyRemoteCommands())
+        assertEquals(listOf(true, false), repo.alarms.value.map { it.enabled })
+
+        bridge.pendingCommands += RemoteAlarmCommand(
+            commandId = "c2",
+            action = "toggle_alarm",
+            targetSlug = "bedtime",
+            label = "Morning Alarm",
+            enabled = false
+        )
+        assertEquals(1, coordinator.pullAndApplyRemoteCommands())
+        assertEquals(listOf(true, false), repo.alarms.value.map { it.enabled })
+    }
+
+    @Test
+    fun `alarm command falls back to a case-insensitive label match only without id or slug`() = runTest {
+        val repo = FakeRepo(listOf(Alarm(id = "a", hour = 6, minute = 0, label = "Morning Alarm")), configuredSettings)
+        val bridge = FakeHaBridge(HandshakeResult.TimedOut)
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+        bridge.pendingCommands += RemoteAlarmCommand(
+            commandId = "c1",
+            action = "toggle_alarm",
+            label = "MORNING ALARM",
+            enabled = false
+        )
+
+        assertEquals(1, coordinator.pullAndApplyRemoteCommands())
+
+        assertFalse(repo.alarms.value.single().enabled)
+    }
+
+    @Test
+    fun `timer command resolves the target by id first, then slug, and label only as fallback`() = runTest {
+        val alpha = WakeTimer(id = "t2", label = "Alpha", durationSeconds = 900L)
+        val zeta = WakeTimer(id = "t1", label = "Zeta", durationSeconds = 600L)
+        val repo = FakeRepo(emptyList(), configuredSettings, initialTimers = listOf(alpha, zeta))
+        val bridge = FakeHaBridge(HandshakeResult.TimedOut)
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+
+        bridge.pendingCommands += RemoteAlarmCommand(
+            commandId = "c1",
+            action = "timer_start",
+            targetTimerId = "t1",
+            targetSlug = "alpha",
+            durationSeconds = 600L
+        )
+        assertEquals(1, coordinator.pullAndApplyRemoteCommands())
+        assertEquals(TimerStatus.IDLE, repo.timers.value[0].status)
+        assertEquals(TimerStatus.RUNNING, repo.timers.value[1].status)
+
+        bridge.pendingCommands += RemoteAlarmCommand(
+            commandId = "c2",
+            action = "timer_pause",
+            targetSlug = "beta",
+            label = "Zeta"
+        )
+        assertEquals(1, coordinator.pullAndApplyRemoteCommands())
+        assertEquals(TimerStatus.RUNNING, repo.timers.value[1].status)
+
+        bridge.pendingCommands += RemoteAlarmCommand(
+            commandId = "c3",
+            action = "timer_pause",
+            label = "ZETA"
+        )
+        assertEquals(1, coordinator.pullAndApplyRemoteCommands())
+        assertEquals(TimerStatus.PAUSED, repo.timers.value[1].status)
+    }
+
+    @Test
+    fun `upsert_alarm creates an alarm when only hour is given and the minute defaults to zero`() = runTest {
+        val repo = FakeRepo(emptyList(), configuredSettings)
+        val bridge = FakeHaBridge(HandshakeResult.TimedOut)
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+        bridge.pendingCommands += RemoteAlarmCommand(commandId = "c1", action = "upsert_alarm", hour = 7)
+
+        assertEquals(1, coordinator.pullAndApplyRemoteCommands())
+
+        val created = repo.alarms.value.single()
+        assertEquals(7, created.hour)
+        assertEquals(0, created.minute)
+    }
+
+    @Test
+    fun `a processed command batch republishes state even when nothing changed and is not applied twice`() = runTest {
+        val repo = FakeRepo(listOf(Alarm(id = "work", hour = 6, minute = 0)), configuredSettings)
+        val bridge = FakeHaBridge(HandshakeResult.TimedOut)
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+        val command = RemoteAlarmCommand(
+            commandId = "c1", action = "toggle_alarm", targetAlarmId = "work", enabled = true
+        )
+        bridge.pendingCommands += command
+        bridge.failClear = true
+
+        assertEquals(1, coordinator.pullAndApplyRemoteCommands())
+        assertEquals(1, bridge.publishStateCount)
+        assertTrue(repo.alarms.value.single().enabled)
+
+        bridge.failClear = false
+        assertEquals(0, coordinator.pullAndApplyRemoteCommands())
+        assertEquals(1, bridge.publishStateCount)
+    }
+
+    @Test
+    fun `a batch whose commands are all invalid still republishes state`() = runTest {
+        val repo = FakeRepo(listOf(Alarm(id = "work", hour = 6, minute = 0)), configuredSettings)
+        val bridge = FakeHaBridge(HandshakeResult.TimedOut)
+        val coordinator = AlarmCoordinator(
+            repo, FakeScheduler(), FakeAudioController(), bridge,
+            FakeHealthChecker(NetworkType.WIFI), this, fixedClock
+        )
+        bridge.invalidPayload = """{"commands":[{"action":"toggle_alarm","enabled":"maybe"}]}"""
+
+        assertEquals(0, coordinator.pullAndApplyRemoteCommands())
+
+        assertEquals(listOf(Alarm(id = "work", hour = 6, minute = 0)), repo.alarms.value)
+        assertEquals(1, bridge.publishStateCount)
+    }
+
+    @Test
     fun `rejected backup import leaves existing alarms alone`() = runTest {
         val repo = FakeRepo(listOf(Alarm(id = "keep", hour = 6, minute = 0)))
         val coordinator = AlarmCoordinator(
@@ -1024,6 +1196,7 @@ class AlarmCoordinatorTest {
         var lastExposedTimerSlugs: List<String> = emptyList()
         var lastRemovedTimerSlugs: List<String> = emptyList()
         var lastPublishedState: StateSnapshotPayload? = null
+        var publishStateCount = 0
         val publishedEvents = mutableListOf<AlarmEventPayload>()
         val pendingCommands = mutableListOf<RemoteAlarmCommand>()
 
@@ -1055,6 +1228,7 @@ class AlarmCoordinatorTest {
         }
 
         override suspend fun publishState(settings: WakeBoxSettings, state: StateSnapshotPayload): Result<Unit> {
+            publishStateCount++
             lastPublishedState = state
             return Result.success(Unit)
         }
@@ -1083,13 +1257,19 @@ class AlarmCoordinatorTest {
         override suspend fun testConnection(settings: WakeBoxSettings) = Result.success("ok")
 
         var failClear = false
+        var invalidPayload: String? = null
 
         override suspend fun consumeCommands(
             settings: WakeBoxSettings,
             apply: suspend (payload: String, commands: List<RemoteAlarmCommand>) -> Unit,
             cleared: suspend () -> Unit
         ): Result<Unit> = runCatching {
-            if (pendingCommands.isNotEmpty()) {
+            val invalid = invalidPayload
+            if (invalid != null) {
+                invalidPayload = null
+                apply(invalid, emptyList())
+                cleared()
+            } else if (pendingCommands.isNotEmpty()) {
                 apply(pendingCommands.toString(), pendingCommands.toList())
                 if (failClear) throw IOException("connection lost")
                 pendingCommands.clear()

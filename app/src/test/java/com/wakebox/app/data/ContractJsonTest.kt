@@ -355,4 +355,19 @@ class ContractJsonTest {
         )
         assertEquals(listOf("timer_pause", "timer_cancel"), arr.map { it.action })
     }
+
+    @Test
+    fun `decodeCommands skips only the malformed command object in a batch`() {
+        val good = """{"command_id":"c1","action":"skip_next","target_slug":"work","skip_next":true}"""
+        val bad = """{"command_id":"c2","action":"toggle_alarm","target_slug":"work","enabled":"maybe"}"""
+
+        val fromArray = ContractJson.decodeCommands("[$good,$bad]")
+        assertEquals(listOf("c1"), fromArray.map { it.commandId })
+
+        val fromWrapper = ContractJson.decodeCommands("""{"commands":[$good,$bad]}""")
+        assertEquals(listOf("c1"), fromWrapper.map { it.commandId })
+
+        val singleBad = ContractJson.decodeCommands(bad)
+        assertEquals(0, singleBad.size)
+    }
 }

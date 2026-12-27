@@ -163,6 +163,7 @@ object ContractJson {
      * - a single command JSON object `{ "action": ... }`
      * - a JSON array of command objects `[ { "action": ... }, ... ]`
      * - a wrapper object `{ "commands": [ ... ] }`
+     * A malformed command object is skipped; the rest of the batch still decodes.
      */
     fun decodeCommands(rawJson: String): List<RemoteAlarmCommand> = runCatching {
         val trimmed = rawJson.trim()
@@ -170,16 +171,21 @@ object ContractJson {
         if (trimmed.startsWith("[")) {
             val arr = JSONArray(trimmed)
             return List(arr.length()) { idx -> arr.optJSONObject(idx) }
-                .mapNotNull { it?.let(::decodeCommandObject) }
+                .mapNotNull { decodeOne(it) }
         }
         val obj = JSONObject(trimmed)
         if (obj.has("commands") && obj.optJSONArray("commands") != null) {
             val arr = obj.getJSONArray("commands")
             return List(arr.length()) { idx -> arr.optJSONObject(idx) }
-                .mapNotNull { it?.let(::decodeCommandObject) }
+                .mapNotNull { decodeOne(it) }
         }
-        listOfNotNull(decodeCommandObject(obj))
+        listOfNotNull(decodeOne(obj))
     }.getOrElse { emptyList() }
+
+    /** Decodes one command object, swallowing per-command errors so one bad entry cannot drop a batch. */
+    private fun decodeOne(obj: JSONObject?): RemoteAlarmCommand? = obj?.let {
+        runCatching { decodeCommandObject(it) }.getOrNull()
+    }
 
     private fun decodeCommandObject(obj: JSONObject): RemoteAlarmCommand? {
         val action = obj.optString("action", "").trim()
